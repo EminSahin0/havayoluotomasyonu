@@ -64,3 +64,9 @@ Deneme hesaplarının giriş bilgileri proje ekibinden istenebilir.
 | `AKEM-Jet/veritabani` | `havayolu_ders.sql`: veritabanının tamamı. Numaralı dosyalar: geliştirme sırasında eklenen kurallar |
 
 Veritabanındaki yolcu, çalışan ve uçuş kayıtları örnek veridir.
+## Grup üyeleri
+
+- Ad Soyad:Asude Hilal Kuzu
+- Ad Soyad:Kadir Onat Doğan
+- Ad Soyad:Muhammed Emin Şahin
+- Ad Soyad:Mehdi Moslemi
