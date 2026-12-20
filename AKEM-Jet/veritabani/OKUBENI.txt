@@ -1,0 +1,30 @@
+AKEM Jet - veritabanı betikleri (PostgreSQL, veritabanı: havayolu_ders)
+
+Hepsini sırayla tek işlemde uygulamak için bu klasörde:
+  psql -U postgres -d havayolu_ders -f 00-hepsini-uygula.sql
+
+01-ftl.sql              Uçuş Görev Süresi (FTL) hesabı: ekip_gorevleri(), ftl_kontrol(), ftl_durumu görünümü,
+                        FTL ihlali doğuracak ekip atamasını reddeden tetikleyici (sefer_ekibi_ftl)
+02-ekip-ve-iocc.sql     ekip_checkin, standby, otel, iocc_olay tabloları; FTL'ye uygun ekip_planla(),
+                        standby_planla(), standby_devreye_al(), ekip_gorev_gunu görünümü
+03-ek-ekip.sql          FTL kurallarıyla yetmeyen ekip havuzuna yeni pilot ve kabin personeli
+04-kapi.sql             kapi tablosu, sefer.varis_kapi, kapı ihtiyacı/çakışma görünümleri, kapi_ata()
+05-bakim-ve-ariza.sql   teknisyen_yetkisi (B1/B2 lisans), bakim_araligi (A/C-check), ariza_kaydi,
+                        yetkisiz kapatmayı reddeden tetikleyiciler, bakim_durumu görünümü
+06-yolcu-rotar-gelir.sql yolcu_talebi, rotar_maliyet, rotar_etkisi() (aktarmalı yolcu ve maliyet),
+                        GELIR departmanı + "gelir" kullanıcısı, sezon_tarifesi, hat_talebi, gelir_hat_analizi
+07-rotar-islemleri.sql  rotar_kaydet() (zincirleme rötar + kapı), rotar_ekip_riski(), ucak_degisim_adaylari(),
+                        ucak_degistir(), ekip_kaydirma_adaylari(), ekip_takas()
+09-iocc-alarm.sql       iocc_alarm görünümü, iocc_otomatik_yedek()
+08-veri-yenile.sql      Bugünden sonraki ekip planını FTL'ye göre yeniden kurar, nöbetçi ayırır, kapı atar
+
+Yedek (değişiklik öncesi): Downloads\AKEM-Jet-Deneme-yedek-18-12\havayolu_ders-yedek.dump
+Geri yüklemek için: pg_restore -U postgres -d havayolu_ders --clean havayolu_ders-yedek.dump
+10-sunum-verisi.sql     Yolcu/bileti sunum için sadeleştirir (bugün+yarın her seferde 2 bilet, müşteri biletleri,
+                        10 aktarmalı yolcu, kara liste). Tarihler current_date'e göre; sunum sabahı tekrar çalıştırılabilir.
+                        Öncesi yedek: Downloads\AKEM-Jet-Deneme-yedek-18-12\havayolu_ders-bilet-azaltma-oncesi.dump
+11-son-kurallar.sql     sefer_durum_degistir() (boarding/kalkış/iniş + bakım kontrolü), geçmiş sefere bilet engeli
+                        (bilet_satis_kontrol), ekip_degisim_adaylari() / ekip_degistir(), izin_onayla() (görev devri),
+                        vardiya kuralları (vardiya_kural) ve vardiya_planla()
+12-onay-ve-uyari.sql    gelir_analizi(sezon) (gelir_hat_analizi görünümünün yerine), gelir_onay tablosu,
+                        gelir_istek() / gelir_karar() (admin onayı), ucucu_uyarilari() (rapor ve FTL uyarısı)
