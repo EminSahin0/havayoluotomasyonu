@@ -7,11 +7,32 @@ internal static class YonetimSekmeleri
         var sayfa = new TabPage("Genel Bakış") { BackColor = Color.White };
         var alan = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(20) };
         sayfa.Controls.Add(alan);
-        Kart("Kesilen bilet", Bilet.Kayitlar.Count);
-        Kart("Check-in yapılan", Bilet.Kayitlar.Count(b => b.Koltuk is not null));
-        Kart("Uçağa binen", Bilet.Kayitlar.Count(b => b.Bindi));
-        Kart("Boarding başlayan sefer", Bilet.BoardingSeferleri.Count);
+        sayfa.Tag = (Action)Yenile;
         return sayfa;
+
+        void Yenile()
+        {
+        foreach (Control c in alan.Controls.Cast<Control>().ToArray()) c.Dispose();
+        var s = Veritabani.Oku("""
+            select count(*) filter (where durum = 'Aktif'),
+                   count(*) filter (where durum = 'Aktif' and check_in_yapildi),
+                   count(*) filter (where bindi),
+                   count(*) filter (where durum = 'Iptal'),
+                   (select count(*) from sefer where kalkis_zamani::date = current_date),
+                   (select count(*) from sefer where durum = 'Boarding'),
+                   (select count(*) from ucak where durum = 'Aktif'),
+                   (select count(*) from yolcu)
+            from bilet
+            """)[0];
+        Kart("Kesilen bilet", Convert.ToInt32(s[0]));
+        Kart("Check-in yapılan", Convert.ToInt32(s[1]));
+        Kart("Uçağa binen", Convert.ToInt32(s[2]));
+        Kart("İptal edilen bilet", Convert.ToInt32(s[3]));
+        Kart("Bugünkü sefer", Convert.ToInt32(s[4]));
+        Kart("Boarding başlayan sefer", Convert.ToInt32(s[5]));
+        Kart("Aktif uçak", Convert.ToInt32(s[6]));
+        Kart("Kayıtlı yolcu", Convert.ToInt32(s[7]));
+        }
 
         void Kart(string baslik, int sayi)
         {
@@ -27,7 +48,8 @@ internal static class YonetimSekmeleri
         }
     }
 
-    public static TabPage Calisanlar()
+    // sefAtayabilir: admin şef atar. ekleyebilir: İnsan Kaynakları yeni çalışan ekler.
+    public static TabPage Calisanlar(bool sefAtayabilir, bool ekleyebilir)
     {
         var sayfa = new TabPage("Çalışanlar")
         {
@@ -69,8 +91,24 @@ internal static class YonetimSekmeleri
             BackColor = Color.FromArgb(230, 126, 34), ForeColor = lacivert, UseVisualStyleBackColor = false
         };
         ata.FlatAppearance.BorderSize = 0;
+        ata.Visible = sefAtayabilir;
+        var ekle = new Button
+        {
+            Text = "Çalışan Ekle", Dock = DockStyle.Right, Width = 130, FlatStyle = FlatStyle.Flat,
+            BackColor = Color.FromArgb(230, 126, 34), ForeColor = lacivert, UseVisualStyleBackColor = false,
+            Visible = ekleyebilir
+        };
+        ekle.FlatAppearance.BorderSize = 0;
+        ekle.Click += (_, _) =>
+        {
+            if (!CalisanEkle.Goster(sayfa)) return;
+            arama.Clear();
+            Yenile();
+            MessageBox.Show(sayfa, "Çalışan eklendi.", "Çalışan Ekle", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        };
         alt.Controls.Add(secim);
         alt.Controls.Add(ata);
+        alt.Controls.Add(ekle);
         sayfa.Controls.Add(tablo);
         sayfa.Controls.Add(alt);
         sayfa.Controls.Add(ust);
@@ -89,7 +127,7 @@ internal static class YonetimSekmeleri
         return sayfa;
 
         Hesap? SeciliHesap() => tablo.SelectedRows.Count == 1
-            ? Hesap.Calisanlar.FirstOrDefault(h => Equals(h.Ad, tablo.SelectedRows[0].Cells["Ad"].Value))
+            ? tablo.SelectedRows[0].Tag as Hesap
             : null;
 
         void SecimiGoster()
@@ -97,7 +135,8 @@ internal static class YonetimSekmeleri
             var hesap = SeciliHesap();
             ata.Enabled = hesap is { Sef: false };
             secim.Text = hesap is null
-                ? (tablo.Rows.Count == 0 ? "Aramaya uygun çalışan bulunamadı." : "Şef atamak için bir çalışan seçin.")
+                ? (tablo.Rows.Count == 0 ? "Aramaya uygun çalışan bulunamadı."
+                    : sefAtayabilir ? "Şef atamak için bir çalışan seçin." : $"{tablo.Rows.Count} çalışan listeleniyor.")
                 : $"{hesap.AdSoyad}  •  {hesap.Departman}" + (hesap.Sef ? "  •  Şef" : "");
         }
 
@@ -110,7 +149,9 @@ internal static class YonetimSekmeleri
                     h.AdSoyad.Contains(sorgu, StringComparison.CurrentCultureIgnoreCase) ||
                     h.Departman.Contains(sorgu, StringComparison.CurrentCultureIgnoreCase))
                 .OrderBy(h => h.AdSoyad, StringComparer.CurrentCultureIgnoreCase))
-                tablo.Rows.Add(hesap.AdSoyad, hesap.Departman, hesap.Sef ? "Şef" : "Çalışan", hesap.Ad);
+                // Giriş hesabı olmayan personelde Ad alanı çalışan numarasıdır; kullanıcı adı gibi gösterilmez
+                tablo.Rows[tablo.Rows.Add(hesap.AdSoyad, hesap.Departman, hesap.Sef ? "Şef" : "Çalışan",
+                    hesap.Ad.All(char.IsAsciiDigit) ? "(giriş hesabı yok)" : hesap.Ad)].Tag = hesap;
 
             tablo.CurrentCell = null;
             tablo.ClearSelection();

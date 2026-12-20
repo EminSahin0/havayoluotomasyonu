@@ -7,7 +7,7 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
         using var tekOturum = new Mutex(true, "AKEM-Jet-Yerel-Oturum", out bool ilkOturum);
-        if (!ilkOturum || !YerelKayit.Yukle()) return;
+        if (!ilkOturum) return;
 
         while (true)
         {
@@ -23,14 +23,12 @@ internal static class Program
             {
                 using var panel = new FrmMusteri(hesap);
                 Application.Run(panel);
-                YerelKayit.Kaydet();
                 if (!panel.CikisYapildi) return;
             }
             else
             {
                 using var panel = new frmPanel(hesap);
                 Application.Run(panel);
-                YerelKayit.Kaydet();
                 if (!panel.CikisYapildi) return;
             }
         }

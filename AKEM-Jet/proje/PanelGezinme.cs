@@ -2,7 +2,7 @@ namespace proje;
 
 internal static class PanelGezinme
 {
-    public static Action<TabPage> Uygula(Form form, Control baslik, TabControl sekmeler, Action<TabPage>? sayfaAcildi = null)
+    public static Action<TabPage> Uygula(Form form, Control baslik, TabControl sekmeler)
     {
         var ust = new FlowLayoutPanel
         {
@@ -12,6 +12,7 @@ internal static class PanelGezinme
         };
         TabPage? gosterilen = null;
         var dugmeler = new Dictionary<TabPage, Button>();
+        var paneller = new Dictionary<TabPage, Panel>();
         var icerik = new Panel { Dock = DockStyle.Fill, BackColor = Color.White };
         var font = new Font("Segoe UI", 10F);
         ust.Disposed += (_, _) => font.Dispose();
@@ -51,20 +52,17 @@ internal static class PanelGezinme
         void Goster(TabPage hedef)
         {
             if (gosterilen == hedef) return;
-            icerik.SuspendLayout();
-            foreach (Control kontrol in icerik.Controls.Cast<Control>().ToArray())
+            // Her sayfanın içeriği ilk açılışta kendi paneline alınır; sonra panel yalnızca gösterilir / gizlenir
+            if (!paneller.TryGetValue(hedef, out var panel))
             {
-                icerik.Controls.Remove(kontrol);
-                gosterilen?.Controls.Add(kontrol);
+                panel = new Panel { Dock = DockStyle.Fill, Padding = hedef.Padding, BackColor = hedef.BackColor, Visible = false };
+                panel.Controls.AddRange(hedef.Controls.Cast<Control>().ToArray());
+                icerik.Controls.Add(panel);
+                paneller[hedef] = panel;
             }
-            foreach (Control kontrol in hedef.Controls.Cast<Control>().ToArray())
-            {
-                icerik.Controls.Add(kontrol);
-            }
+            if (gosterilen is not null) paneller[gosterilen].Visible = false;
+            panel.Visible = true;
             gosterilen = hedef;
-            icerik.Padding = hedef.Padding;
-            icerik.BackColor = hedef.BackColor;
-            icerik.ResumeLayout(true);
             foreach (var (sayfa, dugme) in dugmeler)
             {
                 bool secili = sayfa == hedef;
@@ -73,7 +71,9 @@ internal static class PanelGezinme
                 dugme.AccessibleDescription = secili ? "Seçili sayfa" : string.Empty;
                 dugme.Invalidate();
             }
-            sayfaAcildi?.Invoke(hedef);
+            // Ekranlar her açılışta verisini veritabanından yeniden okur
+            foreach (var ekran in panel.Controls.OfType<IYenilenen>().ToArray()) ekran.Yenile();
+            (hedef.Tag as Action)?.Invoke();
         }
     }
 }

@@ -28,8 +28,7 @@ internal sealed class UcBoarding : UserControl
 
         bindir.Click += (_, _) =>
         {
-            var bilet = Bilet.Kayitlar.FirstOrDefault(b =>
-                string.Equals(b.Pnr, pnr.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+            var bilet = Bilet.Bul(pnr.Text);
             if (bilet is null)
             {
                 sonuc.Text = "Bilet bulunamadı.";
@@ -48,18 +47,18 @@ internal sealed class UcBoarding : UserControl
                 return;
             }
 
-            if (EkEkranlar.KalkanSeferler.Contains(bilet.Sefer))
+            if (bilet.SeferVtDurumu is "Kalkti" or "Indi")
             {
                 sonuc.Text = "Bu sefer tamamlandı.";
                 return;
             }
             if (!bilet.BoardingBasladi)
             {
-                sonuc.Text = "Sefer için boarding henüz başlamadı.";
+                sonuc.Text = "Sefer için boarding henüz başlamadı. (Operasyon Kontrol → Boarding Başlat)";
                 return;
             }
 
-            bilet.Bindi = true;
+            bilet.Bindir();
             sonuc.Text = $"{bilet.Yolcu} | {bilet.Sefer} | {bilet.Koltuk} | Bindi";
         };
     }

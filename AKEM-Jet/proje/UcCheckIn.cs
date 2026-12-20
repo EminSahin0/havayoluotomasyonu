@@ -16,6 +16,7 @@ namespace proje
         private void KoltuklariGuncelle()
         {
             var bilet = aktifBilet;
+            var doluKoltuklar = bilet is null ? new HashSet<string>() : Bilet.DoluKoltuklar(bilet);
             pnlKoltuklar.SuspendLayout();
             foreach (var (sira, dugme) in koltuklar)
             {
@@ -25,9 +26,8 @@ namespace proje
                 if (!uygun || bilet is null) continue;
 
                 dugme.Top = pnlKoltuklar.AutoScrollPosition.Y + 8 + (sira - (business ? 1 : 3)) * 36;
-                bool dolu = Bilet.Kayitlar.Any(b => !b.IptalEdildi && b != bilet &&
-                    b.Sefer == bilet.Sefer && b.Koltuk == dugme.Text);
-                dugme.Enabled = !dolu && !bilet.BoardingBasladi;
+                bool dolu = doluKoltuklar.Contains(dugme.Text);
+                dugme.Enabled = !dolu && !bilet.IslemeKapali;
                 dugme.UseVisualStyleBackColor = false;
                 dugme.BackColor = dolu ? Color.Gainsboro
                     : bilet.Koltuk == dugme.Text ? EkranStili.Turuncu : Color.White;
@@ -47,13 +47,13 @@ namespace proje
             EkranStili.Dugme(bagajKaydet);
             bagajKaydet.Click += (_, _) =>
             {
-                if (aktifBilet is not { Koltuk: not null, IptalEdildi: false, BoardingBasladi: false } bilet ||
+                if (aktifBilet is not { Koltuk: not null, IptalEdildi: false, IslemeKapali: false } bilet ||
                     EkEkranlar.KaraListe.Contains(bilet.KimlikNo))
                 {
                     MessageBox.Show(this, "Bagaj kaydı için geçerli bir bilet ve koltuk seçin.");
                     return;
                 }
-                bilet.BagajKg = bagaj.Value;
+                bilet.BagajKaydet(bagaj.Value);
                 lblSeciliKoltuk.Text = $"Koltuk {bilet.Koltuk} • Bagaj {bilet.BagajKg:N1} kg • Fazla bagaj {bilet.FazlaBagajUcreti:N2} TL";
             };
             var kart = new Button { Text = "Biniş Kartı", AutoSize = true };
@@ -77,8 +77,7 @@ namespace proje
             };
             bul.Click += (_, _) =>
             {
-                aktifBilet = Bilet.Kayitlar.FirstOrDefault(b =>
-                    string.Equals(b.Pnr, pnr.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+                aktifBilet = Bilet.Bul(pnr.Text);
                 if (aktifBilet is { } bilet && (bilet.IptalEdildi || EkEkranlar.KaraListe.Contains(bilet.KimlikNo)))
                 {
                     aktifBilet = null;
@@ -139,20 +138,19 @@ namespace proje
                             return;
                         }
 
-                        if (aktifBilet.BoardingBasladi)
+                        if (aktifBilet.IslemeKapali)
                         {
-                            lblSeciliKoltuk.Text = "Boarding başladığı için check-in kapalı.";
+                            lblSeciliKoltuk.Text = "Boarding başladığı ya da kalkış saati geçtiği için check-in kapalı.";
                             return;
                         }
 
-                        if (Bilet.Kayitlar.Any(b => !b.IptalEdildi && b != aktifBilet &&
-                            b.Sefer == aktifBilet.Sefer && b.Koltuk == koltuk.Text))
+                        if (Bilet.DoluKoltuklar(aktifBilet).Contains(koltuk.Text))
                         {
                             lblSeciliKoltuk.Text = $"Koltuk dolu: {koltuk.Text}";
                             return;
                         }
 
-                        aktifBilet.Koltuk = koltuk.Text;
+                        aktifBilet.KoltukKaydet(koltuk.Text);
                         KoltuklariGuncelle();
                         lblSeciliKoltuk.Text = $"{aktifBilet.Yolcu} | Seçilen koltuk: {koltuk.Text}";
                     };

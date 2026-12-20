@@ -9,7 +9,6 @@ partial class FrmMusteri
     private Button cikis;
     private TabControl sekmeler;
     private TabPage ucusAra;
-    private TabPage biletlerim;
     private UcUcuslar ucuslar;
     private DataGridView biletTablosu;
 
@@ -22,7 +21,6 @@ partial class FrmMusteri
         cikis = new Button();
         sekmeler = new TabControl();
         ucusAra = new TabPage();
-        biletlerim = new TabPage();
         ucuslar = new UcUcuslar();
         biletTablosu = new DataGridView();
         ((System.ComponentModel.ISupportInitialize)biletTablosu).BeginInit();
@@ -73,7 +71,6 @@ partial class FrmMusteri
         sekmeler.DrawMode = TabDrawMode.OwnerDrawFixed;
         sekmeler.DrawItem += frmPanel.Tabana_DrawItem;
         ucusAra.Text = "Uçuş Ara";
-        biletlerim.Text = "Biletlerim";
         ucuslar.Dock = DockStyle.Fill;
         ucusAra.Controls.Add(ucuslar);
         biletTablosu.Dock = DockStyle.Fill;
@@ -85,14 +82,11 @@ partial class FrmMusteri
         biletTablosu.EnableHeadersVisualStyles = false;
         biletTablosu.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(11, 37, 69);
         biletTablosu.ColumnHeadersDefaultCellStyle.ForeColor = Color.White;
-        biletlerim.Padding = new Padding(16);
         biletTablosu.AllowUserToAddRows = false;
         biletTablosu.RowHeadersVisible = false;
         biletTablosu.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
         biletTablosu.BackgroundColor = Color.FromArgb(242, 237, 230);
-        biletlerim.Controls.Add(biletTablosu);
         sekmeler.Controls.Add(ucusAra);
-        sekmeler.Controls.Add(biletlerim);
 
         Controls.Add(sekmeler);
         Controls.Add(ustBant);

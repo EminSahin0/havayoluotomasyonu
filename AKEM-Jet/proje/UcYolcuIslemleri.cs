@@ -28,9 +28,30 @@ internal sealed class UcYolcuIslemleri : UserControl
         alan.Controls.Add(telefon);
         alan.Controls.Add(kaydet);
         alan.Controls.Add(iptal);
+        var talep = new Button { Text = "Özel Talep Ekle", Width = 150, Height = 36 };
+        EkranStili.Dugme(talep, anaIslem: false);
+        alan.Controls.Add(talep);
+        var goruntule = new Button { Text = "Bileti Görüntüle", Width = 150, Height = 36 };
+        EkranStili.Dugme(goruntule, anaIslem: false);
+        alan.Controls.Add(goruntule);
         Controls.Add(alan);
 
         Bilet? aktif = null;
+        goruntule.Click += (_, _) =>
+        {
+            if (aktif is null) sonuc.Text = "Önce PNR ile bileti bulun.";
+            else BinisKarti.Goster(this, aktif);
+        };
+        // Tekerlekli sandalye, özel yemek vb. talepler; kayıt sahibi olarak satış hesabı yazılır
+        talep.Click += (_, _) =>
+        {
+            if (aktif is not { IptalEdildi: false })
+            {
+                sonuc.Text = "Önce aktif bir bileti bulun.";
+                return;
+            }
+            UcYolcuTalepleri.TalepEkle(this, new Hesap("satis", "Satış", HesapTuru.Calisan, "Satış"), aktif.Pnr);
+        };
         pnr.TextChanged += (_, _) =>
         {
             aktif = null;
@@ -42,21 +63,19 @@ internal sealed class UcYolcuIslemleri : UserControl
         };
         bul.Click += (_, _) =>
         {
-            aktif = Bilet.Kayitlar.FirstOrDefault(b =>
-                string.Equals(b.Pnr, pnr.Text.Trim(), StringComparison.OrdinalIgnoreCase));
+            aktif = Bilet.Bul(pnr.Text);
             kaydet.Enabled = aktif is { IptalEdildi: false };
-            iptal.Enabled = aktif is { IptalEdildi: false, Bindi: false, BoardingBasladi: false };
+            iptal.Enabled = aktif is { IptalEdildi: false, Bindi: false, IslemeKapali: false };
             ad.Text = aktif?.Yolcu ?? string.Empty;
             telefon.Text = aktif?.Telefon ?? string.Empty;
             sonuc.Text = aktif is null ? "Bilet bulunamadı." : $"{aktif.Sefer} • {aktif.Paket}" + (aktif.IptalEdildi ? " • İptal" : "");
         };
         iptal.Click += (_, _) =>
         {
-            if (aktif is not { IptalEdildi: false, Bindi: false, BoardingBasladi: false }) return;
+            if (aktif is not { IptalEdildi: false, Bindi: false, IslemeKapali: false }) return;
             if (MessageBox.Show(this, $"{aktif.Pnr} numaralı bilet iptal edilsin mi?",
                 "Bilet iptali", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
-            aktif.IptalEdildi = true;
-            aktif.Koltuk = null;
+            aktif.IptalEt();
             iptal.Enabled = false;
             kaydet.Enabled = false;
             sonuc.Text = $"{aktif.Pnr} • Bilet iptal edildi.";
@@ -72,10 +91,7 @@ internal sealed class UcYolcuIslemleri : UserControl
                 sonuc.Text = "Ad soyadı ve telefon numarasını kontrol edin.";
                 return;
             }
-            int indeks = Bilet.Kayitlar.IndexOf(aktif);
-            if (indeks < 0) return;
-            aktif = aktif with { Yolcu = ad.Text.Trim(), Telefon = numara };
-            Bilet.Kayitlar[indeks] = aktif;
+            aktif = aktif.YolcuGuncelle(ad.Text.Trim(), numara);
             sonuc.Text = $"{aktif.Pnr} • Yolcu bilgileri güncellendi.";
         };
     }

@@ -16,7 +16,15 @@ namespace proje
 
         private void btnGiris_Click(object sender, EventArgs e)
         {
-            AktifHesap = Hesap.Dogrula(txtkullaniciadi.Text, txtsifre.Text);
+            try
+            {
+                AktifHesap = Hesap.Dogrula(txtkullaniciadi.Text, txtsifre.Text);
+            }
+            catch (Npgsql.NpgsqlException hata)
+            {
+                lblhata.Text = "Veritabanına bağlanılamadı: " + hata.Message;
+                return;
+            }
             if (AktifHesap is not null)
 
             {
@@ -39,6 +47,11 @@ namespace proje
         }
 
         private void panel_Paint(object sender, PaintEventArgs e)
+        {
+
+        }
+
+        private void Form1_Load_1(object sender, EventArgs e)
         {
 
         }

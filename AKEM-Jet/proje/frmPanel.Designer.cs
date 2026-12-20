@@ -72,6 +72,7 @@ namespace proje
             lblKarsilama.TabIndex = 0;
             lblKarsilama.Text = "Hoş geldiniz...";
             lblKarsilama.TextAlign = ContentAlignment.MiddleLeft;
+            lblKarsilama.Click += lblKarsilama_Click;
             // 
             // lblJet
             // 

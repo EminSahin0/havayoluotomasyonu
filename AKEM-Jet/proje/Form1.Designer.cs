@@ -172,6 +172,7 @@ namespace proje
             Name = "Form1";
             StartPosition = FormStartPosition.CenterScreen;
             Text = "AKEM Jet Giriş";
+            Load += Form1_Load_1;
             panel.ResumeLayout(false);
             panel.PerformLayout();
             ResumeLayout(false);

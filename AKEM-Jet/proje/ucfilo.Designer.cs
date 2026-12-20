@@ -48,6 +48,7 @@
             grpModeller.TabIndex = 0;
             grpModeller.TabStop = false;
             grpModeller.Text = "Modeller";
+            grpModeller.Enter += grpModeller_Enter;
             // 
             // dgvModeller
             // 

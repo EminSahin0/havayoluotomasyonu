@@ -1,53 +1,109 @@
+using Npgsql;
+
 namespace proje;
 
 internal enum HesapTuru { Admin, Calisan, Musteri }
 internal record Hesap(string Ad, string AdSoyad, HesapTuru Tur, string Departman, bool Sef = false)
 {
+    // Müşteri girişi için veritabanında tablo yok, şimdilik kodda kalıyor
+    private static readonly Hesap musteri = new("musteri", "Deniz Kaya", HesapTuru.Musteri, "Müşteri");
+
+    // Veritabanındaki departman kodları -> ekranların kullandığı adlar
+    private static readonly Dictionary<string, string> departmanAdlari = new()
+    {
+        ["YONETIM"] = "Genel Müdür",
+        ["OPERASYON"] = "Uçuş Operasyonları",
+        ["UCUS"] = "Uçuş Ekibi",
+        ["KABIN"] = "Kabin Ekibi",
+        ["BAKIM"] = "Bakım",
+        ["HAVALIMANI"] = "Havalimanı",
+        ["SATIS"] = "Satış",
+        ["GELIR"] = "Gelir Yönetimi",
+        ["IK"] = "İnsan Kaynakları"
+    };
+
+    private const string HesapSorgusu = """
+        select k.kullanici_adi, c.ad_soyad, d.kod, d.ad, d.sef_id = c.id as sef, k.sifre_hash
+        from kullanici k
+        join calisan c on c.id = k.calisan_id
+        join departman d on d.id = c.departman_id
+        where k.aktif and c.durum = 'Aktif'
+        """;
+
+
+    private const string CalisanSorgusu = """
+    select coalesce(k.kullanici_adi, c.id::text), c.ad_soyad, d.kod, d.ad, d.sef_id = c.id as sef
+    from calisan c
+    join departman d on d.id = c.departman_id
+    left join kullanici k on k.calisan_id = c.id and k.aktif
+    where c.durum = 'Aktif'
+    """;
+
+    private static List<Hesap>? hesaplar;
+
     public static Hesap? Dogrula(string ad, string sifre)
     {
-        var hesap = hesaplar.FirstOrDefault(h => string.Equals(h.Ad, ad.Trim(), StringComparison.OrdinalIgnoreCase));
-        return hesap is not null && sifre == (hesap.Tur switch
-        {
-            HesapTuru.Admin => "admin123",
-            HesapTuru.Musteri => "musteri123",
-            _ => "calisan123"
-        }) ? hesap : null;
+        ad = ad.Trim();
+        if (string.Equals(ad, musteri.Ad, StringComparison.OrdinalIgnoreCase))
+            return sifre == "musteri123" ? musteri : null;
+
+        using var baglanti = Veritabani.Ac();
+        using var komut = new NpgsqlCommand(HesapSorgusu + " and lower(k.kullanici_adi) = lower(@ad)", baglanti);
+        komut.Parameters.AddWithValue("ad", ad);
+        using var okuyucu = komut.ExecuteReader();
+        if (!okuyucu.Read() || !BCrypt.Net.BCrypt.Verify(sifre, okuyucu.GetString(5))) return null;
+
+        var hesap = Oku(okuyucu);
+        hesaplar = null;
+        return hesap;
     }
 
+    // Giriş yapan hesabın calisan tablosundaki id'si (müşteri için 0)
+    internal int CalisanId => calisanId ??= Veritabani.Deger<int>("""
+        select c.id from calisan c left join kullanici k on k.calisan_id = c.id
+        where coalesce(k.kullanici_adi, c.id::text) = @ad
+        """, ("ad", Ad));
+    private int? calisanId;
+
     internal static IEnumerable<Hesap> Calisanlar =>
-        hesaplar.Where(h => h.Tur == HesapTuru.Calisan);
+        Hepsi().Where(h => h.Tur == HesapTuru.Calisan);
+
+    // Yeni çalışan eklenince listenin veritabanından tekrar okunması için
+    internal static void Yenile() => hesaplar = null;
 
     internal static void SefYap(string kullaniciAdi)
     {
-        var secilen = Calisanlar.FirstOrDefault(h => h.Ad == kullaniciAdi);
-        if (secilen is null) return;
-        for (int i = 0; i < hesaplar.Length; i++)
-        {
-            var hesap = hesaplar[i];
-            if (hesap.Tur == HesapTuru.Calisan && hesap.Departman == secilen.Departman)
-                hesaplar[i] = hesap with { Sef = hesap.Ad == kullaniciAdi };
-        }
+        using var baglanti = Veritabani.Ac();
+        using var komut = new NpgsqlCommand("""
+    update departman d set sef_id = c.id
+    from calisan c left join kullanici k on k.calisan_id = c.id
+    where coalesce(k.kullanici_adi, c.id::text) = @ad and d.id = c.departman_id
+    """, baglanti);
+        komut.Parameters.AddWithValue("ad", kullaniciAdi);
+        komut.ExecuteNonQuery();
+        hesaplar = null;
     }
 
-    private static readonly Hesap[] hesaplar =
-    [
-        new("admin", "Kemal Aydın", HesapTuru.Admin, "Genel Müdür"),
-        new("operasyon", "Serkan Yıldız", HesapTuru.Calisan, "Uçuş Operasyonları", true),
-        new("emre", "Emre Şahin", HesapTuru.Calisan, "Uçuş Operasyonları"),
-        new("baspilot", "Murat Koç", HesapTuru.Calisan, "Uçuş Ekibi", true),
-        new("ahmet.arslan", "Ahmet Arslan", HesapTuru.Calisan, "Uçuş Ekibi"),
-        new("elif.yurt", "Elif Yurt", HesapTuru.Calisan, "Uçuş Ekibi"),
-        new("kabinsef", "Derya Aksoy", HesapTuru.Calisan, "Kabin Ekibi", true),
-        new("seda.ay", "Seda Ay", HesapTuru.Calisan, "Kabin Ekibi"),
-        new("pinar.gok", "Pınar Gök", HesapTuru.Calisan, "Kabin Ekibi"),
-        new("bakimsef", "Hakan Çelik", HesapTuru.Calisan, "Bakım", true),
-        new("yusuf", "Yusuf Tan", HesapTuru.Calisan, "Bakım"),
-        new("satissef", "Burak Öz", HesapTuru.Calisan, "Satış", true),
-        new("ayse", "Ayşe Yılmaz", HesapTuru.Calisan, "Satış"),
-        new("havalimanisef", "Selin Kurt", HesapTuru.Calisan, "Havalimanı", true),
-        new("mehmet", "Mehmet Kaya", HesapTuru.Calisan, "Havalimanı"),
-        new("zeynep", "Zeynep Demir", HesapTuru.Calisan, "Havalimanı"),
-        new("iksef", "Gamze Tunç", HesapTuru.Calisan, "İnsan Kaynakları", true),
-        new("musteri", "Deniz Kaya", HesapTuru.Musteri, "Müşteri")
-    ];
+    private static List<Hesap> Hepsi()
+    {
+        if (hesaplar is not null) return hesaplar;
+        using var baglanti = Veritabani.Ac();
+        using var komut = new NpgsqlCommand(CalisanSorgusu, baglanti);
+        using var okuyucu = komut.ExecuteReader();
+        var liste = new List<Hesap>();
+        while (okuyucu.Read()) liste.Add(Oku(okuyucu));
+        return hesaplar = liste;
+    }
+
+    private static Hesap Oku(NpgsqlDataReader okuyucu)
+    {
+        string kod = okuyucu.GetString(2);
+        bool sef = !okuyucu.IsDBNull(4) && okuyucu.GetBoolean(4);
+        return new Hesap(
+            okuyucu.GetString(0),
+            okuyucu.GetString(1),
+            kod == "YONETIM" ? HesapTuru.Admin : HesapTuru.Calisan,
+            departmanAdlari.GetValueOrDefault(kod, okuyucu.GetString(3)),
+            sef);
+    }
 }
