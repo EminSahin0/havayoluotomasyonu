@@ -49,6 +49,44 @@ begin
     return etkilenen;
 end $$;
 
+
+-- Rötar kaydedilmeden önce zincirleme etkiyi gösterir: aynı uçağın o günkü kalan seferleri
+-- yeni kalkış saati ve gecikmesiyle (rotar_kaydet ile aynı hesap: iki sefer arası en az 35 dk).
+create or replace function rotar_zinciri(p_sefer int, p_dakika int)
+returns table (sefer_id int, sefer_no varchar, rota text, plan_kalkis timestamp, yeni_kalkis timestamp,
+               gecikme int, yolcu int, kapi varchar)
+language plpgsql stable as $$
+#variable_conflict use_column
+declare
+    r record;
+    onceki_inis timestamp;
+    g int;
+begin
+    for r in select s.id, s.sefer_no, hk.kod || '→' || hv.kod as rota, s.kalkis_zamani, s.sure_dakika, s.kapi,
+                    (select count(*)::int from bilet b where b.sefer_id = s.id and b.durum = 'Aktif') as yolcu
+             from sefer s join havalimani hk on hk.id = s.kalkis_id join havalimani hv on hv.id = s.varis_id
+             where s.id = any (kalan_rotasyon(p_sefer)) order by s.kalkis_zamani loop
+        g := case when r.id = p_sefer then p_dakika
+                  else greatest(0, ceil(extract(epoch from onceki_inis + interval '35 minutes' - r.kalkis_zamani) / 60)::int) end;
+        onceki_inis := r.kalkis_zamani + make_interval(mins => g + r.sure_dakika);
+        sefer_id := r.id; sefer_no := r.sefer_no; rota := r.rota; plan_kalkis := r.kalkis_zamani;
+        yeni_kalkis := r.kalkis_zamani + make_interval(mins => g); gecikme := g; yolcu := r.yolcu; kapi := r.kapi;
+        return next;
+    end loop;
+end $$;
+
+-- Zincirdeki her gecikmeli seferin aktarmalı yolcuları (rotar_etkisi, o seferin kendi gecikmesiyle)
+create or replace function rotar_zincir_etkisi(p_sefer int, p_dakika int)
+returns table (etkilenen_sefer varchar, pnr varchar, yolcu varchar, aktarma_sefer text, aktarma_kalkis timestamp,
+               yeni_inis timestamp, kalan_dk int, kaciriyor boolean, alternatif text,
+               otel numeric, ikram numeric, tazminat numeric, yeni_bilet numeric)
+language sql stable as $$
+    select z.sefer_no, e.*
+    from rotar_zinciri(p_sefer, p_dakika) z
+    cross join lateral rotar_etkisi(z.sefer_id, z.gecikme) e
+    where z.sefer_id = p_sefer or z.gecikme > 0
+$$;
+
 -- Rötar senaryosunda ekibin FTL durumu
 create or replace function rotar_ekip_riski(p_sefer int, p_dakika int)
 returns table (calisan_id int, ad_soyad varchar, gorev varchar, fdp_simdi int, fdp_rotarli int, ihlal text)
@@ -79,7 +117,9 @@ language sql stable as $$
                                        and b.durum = 'Aktif' group by b.sefer_id) x) as yolcu,
                (select max(s2.kalkis_zamani + make_interval(mins => s2.sure_dakika + s2.gecikme_dakika))
                 from sefer s2 where s2.id = any (kalan_rotasyon(s.id))) as rota_bitis,
-               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar
+               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar,
+               (select count(*) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kabin Amiri', 'Kabin Memuru')) as kabin,
+               (select m.min_kabin_memuru from ucak u join ucak_model m on m.id = u.model_id where u.id = s.ucak_id) as min_kabin
         from sefer s where s.id = p_sefer
     ), uygun_ucak as (
         select u.id, u.kuyruk_no, m.ad, m.toplam_koltuk, m.id as model_id
@@ -87,6 +127,8 @@ language sql stable as $$
         join bakim_durumu bd on bd.ucak_id = u.id
         cross join h
         where u.durum = 'Aktif' and u.id <> h.ucak_id and not bd.ucusa_engel and bd.acheck_kalan > 10
+          -- büyük uçak daha çok kabin görevlisi ister: mevcut kabin ekibi yeni modele yetmeli
+          and m.min_kabin_memuru <= h.kabin
           and not exists (select 1 from bakim_kaydi b where b.ucak_id = u.id and b.bitis is null)
           -- mevcut pilotlar yeni modele yetkili olmalı
           and not exists (select 1 from unnest(h.pilotlar) pl
@@ -115,7 +157,8 @@ language sql stable as $$
     join lateral (
         select s.id, s.sefer_no, s.kalkis_zamani, hk.kod || '→' || hv.kod as rota,
                (select count(*) from bilet b where b.sefer_id = s.id and b.durum = 'Aktif') as yolcu,
-               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar
+               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar,
+               (select count(*) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kabin Amiri', 'Kabin Memuru')) as kabin
         from sefer s
         join havalimani hk on hk.id = s.kalkis_id join havalimani hv on hv.id = s.varis_id
         where s.ucak_id = k.id and s.kalkis_id = h.kalkis_id and s.durum = 'Planlandi'
@@ -123,6 +166,8 @@ language sql stable as $$
           and s.kalkis_zamani between h.kalkis_zamani - interval '2 hours' and h.kalkis_zamani + interval '2 hours'
     ) d on true
     where d.yolcu < coalesce(h.yolcu, 0) and k.toplam_koltuk >= coalesce(h.yolcu, 0)
+      -- takas edilen seferin kabin ekibi de gecikmeli uçağa yetmeli
+      and d.kabin >= h.min_kabin
       -- takas edilen seferin pilotları da gecikmeli uçağın modeline yetkili olmalı
       and not exists (select 1 from unnest(d.pilotlar) pl
                       where not exists (select 1 from pilot_tip_yetkisi t join ucak u on u.model_id = t.model_id

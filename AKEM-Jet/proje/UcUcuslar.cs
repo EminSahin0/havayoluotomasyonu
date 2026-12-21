@@ -132,6 +132,9 @@ public partial class UcUcuslar : UserControl, IYenilenen
         if (!satisAcik || Secili is not { } s) return;
         using var biletFormu = new FrmBiletAl { Text = $"{s[0]} • {s[1]} {s[4]} • {s[2]} → {s[3]}" };
         if (biletFormu.ShowDialog(this) != DialogResult.OK) return;
+        // Müşteri kendi alırken göstermelik ödeme ekranı açılır; satış ofisinde (musteriAdi null) açılmaz
+        if (musteriAdi is not null && !FrmOdeme.Goster(this, $"{s[0]} • {s[1]} {s[4]} • {biletFormu.Paket}",
+                biletFormu.Paket == "Business" ? (string)s[8] : (string)s[7])) return;
 
         Bilet bilet;
         try

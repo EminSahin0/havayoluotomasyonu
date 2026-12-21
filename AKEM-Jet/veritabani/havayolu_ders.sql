@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict b8ivQha1F4XfNqEg2cfB3JwynaQkPlFhi69lMr89v7LaXSakYTQKuOe67roeJl9
+\restrict ax193slX9XAeqw2JgqtFyAjVbFlTbd9pBEletjuqRtS5mI68Nq0GrCsiYnzoIyi
 
 -- Dumped from database version 17.10
 -- Dumped by pg_dump version 17.10
@@ -31,6 +31,49 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
 --
 
 COMMENT ON EXTENSION pgcrypto IS 'cryptographic functions';
+
+
+--
+-- Name: akem_anahtar(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.akem_anahtar() RETURNS bytea
+    LANGUAGE plpgsql STABLE
+    AS $$
+declare
+    a text := current_setting('akem.anahtar', true);
+begin
+    if coalesce(a, '') = '' then
+        raise exception 'Kişisel veri anahtarı tanımlı değil (set akem.anahtar = ...)' using errcode = 'P0001';
+    end if;
+    return digest(a, 'sha256');
+end $$;
+
+
+--
+-- Name: FUNCTION akem_anahtar(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.akem_anahtar() IS 'Oturumdaki akem.anahtar ayarından AES anahtarı üretir; yoksa hata verir';
+
+
+--
+-- Name: coz(bytea); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.coz(p bytea) RETURNS text
+    LANGUAGE sql STABLE STRICT
+    AS $$
+    select convert_from(decrypt_iv(p, akem_anahtar(),
+                        substring(hmac('akem-iv', akem_anahtar(), 'sha256') from 1 for 16), 'aes-cbc/pad:pkcs'), 'UTF8')
+$$;
+
+
+--
+-- Name: FUNCTION coz(p bytea); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.coz(p bytea) IS 'Şifreyi çözer. Önce: set akem.anahtar = ''AKEM-Jet-2026-kisisel-veri''; sonra select coz(tc) from yolcu;';
 
 
 --
@@ -464,6 +507,13 @@ end $$;
 
 
 --
+-- Name: FUNCTION ftl_kontrol(p_calisan integer, p_ek integer[], p_haric integer[], p_rotar_sefer integer, p_rotar_dk integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.ftl_kontrol(p_calisan integer, p_ek integer[], p_haric integer[], p_rotar_sefer integer, p_rotar_dk integer) IS 'Bir kişiye seferler eklenirse/çıkarılırsa FTL ihlali olur mu';
+
+
+--
 -- Name: gecmis_seferleri_kapat(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -490,7 +540,7 @@ end $$;
 -- Name: gelir_analizi(integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
-CREATE FUNCTION public.gelir_analizi(p_sezon integer) RETURNS TABLE(id integer, sefer_no text, rota text, model text, kapasite integer, gunluk_talep integer, gecmis_ort numeric, tahmin integer, doluluk integer, onerilen_model text, fiyat numeric, sezon_fiyati numeric, onerilen_fiyat numeric, satilan integer, satis_geliri numeric, sezon text, sezon_carpani numeric)
+CREATE FUNCTION public.gelir_analizi(p_sezon integer) RETURNS TABLE(id integer, sefer_no text, rota text, model text, kapasite integer, gunluk_talep integer, gecmis_ort numeric, tahmin integer, doluluk integer, onerilen_model text, fiyat numeric, sezon_fiyati numeric, onerilen_fiyat numeric, satilan integer, satis_geliri numeric, sezon text, sezon_carpani numeric, rota_uzun text)
     LANGUAGE sql STABLE
     AS $$
     with sezon as (
@@ -515,7 +565,9 @@ CREATE FUNCTION public.gelir_analizi(p_sezon integer) RETURNS TABLE(id integer, 
                -- tahmin: baz talep x sezon talep çarpanı; gerçekleşen satış daha yüksekse o esas alınır
                greatest(round(h.gunluk_talep * z.talep), round(coalesce(g.ort, 0)))::int as tahmin,
                hv.ulke <> 'Türkiye' or hk.ulke <> 'Türkiye' as dis_hat,
-               coalesce(st.adet, 0) as adet, coalesce(st.gelir, 0) as gelir, z.ad as sezon, z.fiyat as carpan
+               coalesce(st.adet, 0) as adet, coalesce(st.gelir, 0) as gelir, z.ad as sezon, z.fiyat as carpan,
+               -- ekranda: havalimanı adı (kodu), ör. Esenboğa (ESB) → İstanbul (IST)
+               replace(hk.ad, ' Havalimanı', '') || ' (' || hk.kod || ') → ' || replace(hv.ad, ' Havalimanı', '') || ' (' || hv.kod || ')' as rota_uzun
         from sefer_programi p
         join havalimani hk on hk.id = p.kalkis_id join havalimani hv on hv.id = p.varis_id
         join ucak_model m on m.id = p.model_id
@@ -536,7 +588,7 @@ CREATE FUNCTION public.gelir_analizi(p_sezon integer) RETURNS TABLE(id integer, 
                                 when 1.0 * t.tahmin / t.kapasite >= 0.85 then 1.08
                                 when 1.0 * t.tahmin / t.kapasite < 0.50 then 0.88
                                 when 1.0 * t.tahmin / t.kapasite < 0.65 then 0.95 else 1 end / 10) * 10,
-           t.adet::int, t.gelir, t.sezon, t.carpan
+           t.adet::int, t.gelir, t.sezon, t.carpan, t.rota_uzun
     from temel t
 $$;
 
@@ -570,6 +622,11 @@ begin
                    to_char(z.bitis, 'DD.MM.YYYY'), z.carpan, z.talep_carpani)
             into k, e from sezon_tarifesi z where z.id = p_hedef;
         end if;
+    elsif p_tur = 'SezonSil' then
+        select 'Sezonu sil: ' || z.ad, format('%s: %s – %s, fiyat ×%s, talep ×%s', z.ad, to_char(z.baslangic, 'DD.MM.YYYY'),
+               to_char(z.bitis, 'DD.MM.YYYY'), z.carpan, z.talep_carpani), 'Silinecek'
+        into k, e, y from sezon_tarifesi z where z.id = p_hedef;
+        if k is null then raise exception 'Sezon bulunamadı.'; end if;
     else
         k := 'Sezon tarifesini seferlere uygula'; e := 'Mevcut sefer fiyatları';
         select count(*) || ' gelecek sefer: program fiyatı × sezon çarpanı' into y
@@ -625,6 +682,12 @@ begin
     elsif o.tur = 'Sezon' and o.hedef_id is null then
         insert into sezon_tarifesi (ad, baslangic, bitis, carpan, talep_carpani)
         values (o.veri ->> 'ad', (o.veri ->> 'bas')::date, (o.veri ->> 'bit')::date, (o.veri ->> 'carpan')::numeric, (o.veri ->> 'talep')::numeric);
+    elsif o.tur = 'SezonSil' then
+        delete from sezon_tarifesi where id = o.hedef_id;
+        -- silinen sezon için bekleyen düzenleme isteği artık anlamsız
+        update gelir_onay set durum = 'Reddedildi', karar_veren_id = p_karar_veren, karar_zamani = now()
+        where tur = 'Sezon' and hedef_id = o.hedef_id and durum = 'Bekliyor';
+        return o.konu || ': onaylandı, sezon silindi. Sefer fiyatlarına yansıması için "Seferlere Uygula" gerekir.';
     elsif o.tur = 'Sezon' then
         update sezon_tarifesi set ad = o.veri ->> 'ad', baslangic = (o.veri ->> 'bas')::date, bitis = (o.veri ->> 'bit')::date,
                                   carpan = (o.veri ->> 'carpan')::numeric, talep_carpani = (o.veri ->> 'talep')::numeric
@@ -635,6 +698,13 @@ begin
     end if;
     return o.konu || ': onaylandı → ' || o.yeni;
 end $$;
+
+
+--
+-- Name: FUNCTION gelir_karar(p_id integer, p_onay boolean, p_karar_veren integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.gelir_karar(p_id integer, p_onay boolean, p_karar_veren integer) IS 'Admin kararı: onaylanan gelir isteğini uygular';
 
 
 --
@@ -682,6 +752,13 @@ begin
     end loop;
     return atanan;
 end $$;
+
+
+--
+-- Name: FUNCTION iocc_otomatik_yedek(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.iocc_otomatik_yedek() IS 'Rapor saatine 30 dk kala check-in yapmayanın yerine nöbetçi atar';
 
 
 --
@@ -847,7 +924,8 @@ CREATE FUNCTION public.rotar_etkisi(p_sefer integer, p_dakika integer) RETURNS T
     LANGUAGE sql STABLE
     AS $$
     with s as (
-        select s.*, s.kalkis_zamani + make_interval(mins => s.sure_dakika + s.gecikme_dakika) as plan_inis,
+        -- aktarmalı yolcu, tarifedeki (rötarsız) inişe göre bulunur; böylece rötar kaydedildikten sonra da listede kalır
+        select s.*, s.kalkis_zamani + make_interval(mins => s.sure_dakika) as plan_inis,
                s.kalkis_zamani + make_interval(mins => s.sure_dakika + p_dakika) as yeni_inis
         from sefer s where s.id = p_sefer
     ), m as (select kalem, tutar from rotar_maliyet), ak as (
@@ -865,25 +943,42 @@ CREATE FUNCTION public.rotar_etkisi(p_sefer integer, p_dakika integer) RETURNS T
     ), sonuc as (
         select ak.*,
                (extract(epoch from ak.s2_kalkis - ak.yeni_inis) / 60)::int as kalan,
-               ak.s2_kalkis < ak.yeni_inis + make_interval(mins => (select tutar from m where kalem = 'Asgari Aktarma Suresi')::int) as kacti,
-               (select a.sefer_no || ' ' || to_char(a.kalkis_zamani, 'DD.MM HH24:MI') from sefer a
-                where a.kalkis_id = ak.kalkis_id and a.varis_id = ak.varis_id and a.durum = 'Planlandi'
-                  and a.kalkis_zamani >= ak.yeni_inis + interval '60 minutes'
-                order by a.kalkis_zamani limit 1) as alt,
-               (select a.kalkis_zamani from sefer a
-                where a.kalkis_id = ak.kalkis_id and a.varis_id = ak.varis_id and a.durum = 'Planlandi'
-                  and a.kalkis_zamani >= ak.yeni_inis + interval '60 minutes'
-                order by a.kalkis_zamani limit 1) as alt_zaman
+               ak.s2_kalkis < ak.yeni_inis + make_interval(mins => (select tutar from m where kalem = 'Asgari Aktarma Suresi')::int) as kacti
         from ak
+    ), alt_ucus as (
+        -- Alternatif: yalnızca aktarmayı kaçıran yolcu için; aynı hatta, kendi rötarıyla birlikte
+        -- asgari aktarma süresinden sonra kalkan ve boş koltuğu olan ilk uçuş
+        select r.*, a.sefer_no as alt_no, a.kalkis as alt_zaman, a.bos
+        from sonuc r
+        left join lateral (
+            select x.sefer_no, x.kalkis_zamani + make_interval(mins => x.gecikme_dakika) as kalkis,
+                   um.toplam_koltuk - (select count(*) from bilet b where b.sefer_id = x.id and b.durum = 'Aktif') as bos
+            from sefer x join ucak u on u.id = x.ucak_id join ucak_model um on um.id = u.model_id
+            where r.kacti and x.kalkis_id = r.kalkis_id and x.varis_id = r.varis_id and x.durum = 'Planlandi' and x.id <> r.s2_id
+              and x.kalkis_zamani + make_interval(mins => x.gecikme_dakika)
+                  >= r.yeni_inis + make_interval(mins => (select tutar from m where kalem = 'Asgari Aktarma Suresi')::int)
+              and um.toplam_koltuk > (select count(*) from bilet b where b.sefer_id = x.id and b.durum = 'Aktif')
+            order by 2 limit 1
+        ) a on true
     )
-    select r.pnr, r.ad_soyad, r.sefer_no, r.s2_kalkis, r.yeni_inis, r.kalan, r.kacti, coalesce(r.alt, 'Yok'),
+    select r.pnr, r.ad_soyad, r.sefer_no, r.s2_kalkis, r.yeni_inis, r.kalan, r.kacti,
+           case when not r.kacti then '-'
+                when r.alt_no is null then 'Yok (bilet iadesi)'
+                else r.alt_no || ' ' || to_char(r.alt_zaman, 'DD.MM HH24:MI') || ' (' || r.bos || ' boş koltuk)' end,
            case when r.kacti and (r.alt_zaman is null or r.alt_zaman::date > r.yeni_inis::date)
                 then (select tutar from m where kalem = 'Otel') else 0 end,
            case when r.kacti then (select tutar from m where kalem = 'Ikram') else 0 end,
            case when r.kacti then (select tutar from m where kalem = case when r.dis_hat then 'Tazminat Dis Hat' else 'Tazminat Ic Hat' end) else 0 end,
            case when r.kacti then r.fiyat else 0 end
-    from sonuc r
+    from alt_ucus r
 $$;
+
+
+--
+-- Name: FUNCTION rotar_etkisi(p_sefer integer, p_dakika integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.rotar_etkisi(p_sefer integer, p_dakika integer) IS 'Bir seferin rötarında aktarmalı yolcular: kaçıran, alternatif uçuş, maliyet';
 
 
 --
@@ -924,6 +1019,68 @@ begin
     perform kapi_ata(gun, gun);
     return etkilenen;
 end $$;
+
+
+--
+-- Name: FUNCTION rotar_kaydet(p_sefer integer, p_dakika integer, p_aciklama text); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.rotar_kaydet(p_sefer integer, p_dakika integer, p_aciklama text) IS 'Rötarı kaydeder, aynı uçağın sonraki seferlerine zincirler, kapıları yeniden atar';
+
+
+--
+-- Name: rotar_zincir_etkisi(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rotar_zincir_etkisi(p_sefer integer, p_dakika integer) RETURNS TABLE(etkilenen_sefer character varying, pnr character varying, yolcu character varying, aktarma_sefer text, aktarma_kalkis timestamp without time zone, yeni_inis timestamp without time zone, kalan_dk integer, kaciriyor boolean, alternatif text, otel numeric, ikram numeric, tazminat numeric, yeni_bilet numeric)
+    LANGUAGE sql STABLE
+    AS $$
+    select z.sefer_no, e.*
+    from rotar_zinciri(p_sefer, p_dakika) z
+    cross join lateral rotar_etkisi(z.sefer_id, z.gecikme) e
+    where z.sefer_id = p_sefer or z.gecikme > 0
+$$;
+
+
+--
+-- Name: FUNCTION rotar_zincir_etkisi(p_sefer integer, p_dakika integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.rotar_zincir_etkisi(p_sefer integer, p_dakika integer) IS 'Zincirdeki bütün gecikmeli seferlerin aktarmalı yolcuları';
+
+
+--
+-- Name: rotar_zinciri(integer, integer); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.rotar_zinciri(p_sefer integer, p_dakika integer) RETURNS TABLE(sefer_id integer, sefer_no character varying, rota text, plan_kalkis timestamp without time zone, yeni_kalkis timestamp without time zone, gecikme integer, yolcu integer, kapi character varying)
+    LANGUAGE plpgsql STABLE
+    AS $$
+#variable_conflict use_column
+declare
+    r record;
+    onceki_inis timestamp;
+    g int;
+begin
+    for r in select s.id, s.sefer_no, hk.kod || '→' || hv.kod as rota, s.kalkis_zamani, s.sure_dakika, s.kapi,
+                    (select count(*)::int from bilet b where b.sefer_id = s.id and b.durum = 'Aktif') as yolcu
+             from sefer s join havalimani hk on hk.id = s.kalkis_id join havalimani hv on hv.id = s.varis_id
+             where s.id = any (kalan_rotasyon(p_sefer)) order by s.kalkis_zamani loop
+        g := case when r.id = p_sefer then p_dakika
+                  else greatest(0, ceil(extract(epoch from onceki_inis + interval '35 minutes' - r.kalkis_zamani) / 60)::int) end;
+        onceki_inis := r.kalkis_zamani + make_interval(mins => g + r.sure_dakika);
+        sefer_id := r.id; sefer_no := r.sefer_no; rota := r.rota; plan_kalkis := r.kalkis_zamani;
+        yeni_kalkis := r.kalkis_zamani + make_interval(mins => g); gecikme := g; yolcu := r.yolcu; kapi := r.kapi;
+        return next;
+    end loop;
+end $$;
+
+
+--
+-- Name: FUNCTION rotar_zinciri(p_sefer integer, p_dakika integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.rotar_zinciri(p_sefer integer, p_dakika integer) IS 'Rötar kaydedilmeden zincirleme gecikecek seferleri hesaplar';
 
 
 --
@@ -1056,6 +1213,25 @@ $$;
 
 
 --
+-- Name: sifrele(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.sifrele(p text) RETURNS bytea
+    LANGUAGE sql STABLE STRICT
+    AS $$
+    select encrypt_iv(convert_to(p, 'UTF8'), akem_anahtar(),
+                      substring(hmac('akem-iv', akem_anahtar(), 'sha256') from 1 for 16), 'aes-cbc/pad:pkcs')
+$$;
+
+
+--
+-- Name: FUNCTION sifrele(p text); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.sifrele(p text) IS 'Metni AES-256 ile şifreler (anahtar: set akem.anahtar = ...)';
+
+
+--
 -- Name: standby_devreye_al(integer, integer, text, integer); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1110,6 +1286,13 @@ end $$;
 
 
 --
+-- Name: FUNCTION standby_devreye_al(p_sefer integer, p_eski integer, p_neden text, p_yedek integer); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.standby_devreye_al(p_sefer integer, p_eski integer, p_neden text, p_yedek integer) IS 'Ekipten birinin yerine uygun nöbetçiyi atar';
+
+
+--
 -- Name: standby_planla(date, date); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1150,7 +1333,13 @@ begin
                               and gun between i.baslangic and i.bitis)
             -- önce tek modele yetkili olanlar (çok yetkili pilotlar uçuşa kalsın)
             order by (select count(*) from pilot_tip_yetkisi t where t.pilot_id = c.id), random()
-            limit rol.adet;
+            limit greatest(0, rol.adet - (
+                select count(*) from standby s
+                left join pilot p on p.calisan_id = s.calisan_id
+                left join kabin_memuru k on k.calisan_id = s.calisan_id
+                where s.tarih = gun and s.baslangic = rol.bas and coalesce(p.rutbe, k.rutbe) = rol.gorev
+                  and (rol.model is null or exists (select 1 from pilot_tip_yetkisi t
+                                                    where t.pilot_id = s.calisan_id and t.model_id = rol.model))));
             get diagnostics n = row_count;
             toplam := toplam + n;
         end loop;
@@ -1179,14 +1368,14 @@ begin
     -- 1) Her seferde 2 normal bilet
     for s in select id from sefer where kalkis_zamani::date = p_gun and durum <> 'Iptal' loop
         eksik := 2 - (select count(*) from bilet b join yolcu yy on yy.id = b.yolcu_id
-                      where b.sefer_id = s.id and b.durum = 'Aktif' and b.satin_alan is null and yy.tc not like '7000000%');
+                      where b.sefer_id = s.id and b.durum = 'Aktif' and b.satin_alan is null and coz(yy.tc) not like '7000000%');
         for i in 1 .. greatest(eksik, 0) loop
             n := n + 1;
             insert into yolcu (tc, ad_soyad, telefon)
-            values ('6' || lpad((1000000000 + n * 7919 % 899999999)::text, 10, '0'),
+            values (tc_sifrele('6' || lpad((1000000000 + n * 7919 % 899999999)::text, 10, '0')),
                     (array['Ali','Ayşe','Mehmet','Zeynep','Mustafa','Elif','Ahmet','Fatma','Can','Ece','Emre','Selin','Burak','Deniz'])[1 + n % 14] || ' ' ||
                     (array['Yılmaz','Kaya','Demir','Şahin','Çelik','Yıldız','Aydın','Öztürk','Arslan','Doğan','Koç','Kurt'])[1 + (n / 14) % 12],
-                    '0533' || lpad((4440000 + n % 5559999)::text, 7, '0'))
+                    sifrele('0533' || lpad((4440000 + n % 5559999)::text, 7, '0')))
             on conflict (tc) do nothing
             returning id into y;
             continue when y is null;
@@ -1201,7 +1390,7 @@ begin
             select b.id, row_number() over (partition by b.sefer_id order by b.id) sira
             from bilet b join yolcu yy on yy.id = b.yolcu_id join sefer x on x.id = b.sefer_id
             where x.kalkis_zamani::date = p_gun and b.durum = 'Aktif' and b.satin_alan is null
-              and yy.tc not like '7000000%' and b.sinif = 'Ekonomi') t
+              and coz(yy.tc) not like '7000000%' and b.sinif = 'Ekonomi') t
         where sira = 1)
     update bilet b set check_in_yapildi = true, koltuk_no = (3 + b.id % 10)::text || substr('ABCDEF', 1 + b.id % 6, 1)
     from ilk where ilk.id = b.id and not b.check_in_yapildi;
@@ -1213,14 +1402,14 @@ begin
     -- 3) 10 aktarmalı yolcu (Rötar Yönetimi ekranı için), üç ayrı bağlantıda
     for cift in select * from (values ('AK402', 'AK707', 5), ('AK204', 'AK703', 3), ('AK104', 'AK703', 2)) v(gelen, giden, adet) loop
         eksik := cift.adet - (select count(*) from bilet b join yolcu yy on yy.id = b.yolcu_id join sefer x on x.id = b.sefer_id
-                              where yy.tc like '7000000%' and x.sefer_no = cift.gelen and x.kalkis_zamani::date = p_gun);
+                              where coz(yy.tc) like '7000000%' and x.sefer_no = cift.gelen and x.kalkis_zamani::date = p_gun);
         for i in 1 .. greatest(eksik, 0) loop
-            a := (select coalesce(max(substr(tc, 8)::int), 0) from yolcu where tc like '7000000%') + 1;
+            a := (select coalesce(max(substr(coz(tc), 8)::int), 0) from yolcu where coz(tc) like '7000000%') + 1;
             insert into yolcu (tc, ad_soyad, telefon)
-            values ('7000000' || lpad(a::text, 4, '0'),
+            values (tc_sifrele('7000000' || lpad(a::text, 4, '0')),
                     (array['Selim','Nazan','Orhan','Berna','Kaya','Tülin','Rıza','Melek','Cengiz','Aylin'])[1 + a % 10] || ' ' ||
                     (array['Aktaş','Bayram','Çınar','Duman','Erkan','Fidan','Gezer','Hızlı'])[1 + a % 8],
-                    '0532' || lpad((5550000 + a)::text, 7, '0'))
+                    sifrele('0532' || lpad((5550000 + a)::text, 7, '0')))
             returning id into y;
             insert into bilet (sefer_id, yolcu_id, fiyat)
             select x.id, y, x.fiyat from sefer x where x.sefer_no in (cift.gelen, cift.giden) and x.kalkis_zamani::date = p_gun;
@@ -1246,6 +1435,28 @@ begin
     perform set_config('akem.veri_yukleme', 'hayir', true);
     return eklenen;
 end $$;
+
+
+--
+-- Name: tc_sifrele(text); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.tc_sifrele(p text) RETURNS bytea
+    LANGUAGE plpgsql STABLE STRICT
+    AS $_$
+begin
+    if trim(p) !~ '^[1-9][0-9]{10}$' then
+        raise exception 'T.C. kimlik no 11 haneli olmalı ve 0 ile başlamamalı' using errcode = 'P0001';
+    end if;
+    return sifrele(trim(p));
+end $_$;
+
+
+--
+-- Name: FUNCTION tc_sifrele(p text); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.tc_sifrele(p text) IS 'TC''nin 11 hane olduğunu denetler ve şifreler; arama: where tc = tc_sifrele(''...'')';
 
 
 --
@@ -1277,6 +1488,22 @@ begin
                 (select ad_soyad from calisan where id = new.kapatan_id), new.kategori using errcode = 'P0002';
         end if;
         new.kapanis_zamani := coalesce(new.kapanis_zamani, now());
+    end if;
+    return new;
+end $$;
+
+
+--
+-- Name: trg_bakim_atama(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trg_bakim_atama() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+begin
+    if new.bitis is null and not teknisyen_yetkili(new.teknisyen_id, new.ucak_id, new.kategori) then
+        raise exception 'Yetkisiz atama: % bu uçak modeli için geçerli % lisansına sahip değil.',
+            (select ad_soyad from calisan where id = new.teknisyen_id), new.kategori using errcode = 'P0002';
     end if;
     return new;
 end $$;
@@ -1359,6 +1586,40 @@ end $$;
 
 
 --
+-- Name: trg_ucak_aktif_kontrol(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trg_ucak_aktif_kontrol() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+declare
+    a_kalan numeric := (select aralik_saat from bakim_araligi where tur = 'A-check') - (new.toplam_ucus_saati - new.son_acheck_saati);
+    c_kalan numeric := (select aralik_saat from bakim_araligi where tur = 'C-check') - (new.toplam_ucus_saati - coalesce(new.son_ccheck_saati, 0));
+begin
+    if new.durum = 'Aktif' and old.durum <> 'Aktif' then
+        if exists (select 1 from bakim_kaydi where ucak_id = new.id and bitis is null) then
+            raise exception '% uçağının açık bakım kaydı var. Önce Bakım ekranından bakımı tamamlayın.', new.kuyruk_no using errcode = 'P0001';
+        end if;
+        if exists (select 1 from ariza_kaydi where ucak_id = new.id and durum = 'Acik' and ucusa_engel) then
+            raise exception '% uçağında uçuşa engel açık arıza var. Önce arıza kapatılmalı.', new.kuyruk_no using errcode = 'P0001';
+        end if;
+        if a_kalan < 0 or c_kalan < 0 then
+            raise exception '% uçağının %-check süresi % saat geçmiş. Önce Bakım ekranından bakım kaydı açılıp tamamlanmalı.',
+                new.kuyruk_no, case when a_kalan < 0 then 'A' else 'C' end, round(-least(a_kalan, c_kalan)) using errcode = 'P0001';
+        end if;
+    end if;
+    return new;
+end $$;
+
+
+--
+-- Name: FUNCTION trg_ucak_aktif_kontrol(); Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON FUNCTION public.trg_ucak_aktif_kontrol() IS 'Tetikleyici: uçak Aktif yapılırken açık bakım kaydı, uçuşa engel arıza veya süresi geçmiş A/C-check varsa reddeder.';
+
+
+--
 -- Name: trg_vardiya_kural(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -1389,7 +1650,9 @@ CREATE FUNCTION public.ucak_degisim_adaylari(p_sefer integer) RETURNS TABLE(ucak
                                        and b.durum = 'Aktif' group by b.sefer_id) x) as yolcu,
                (select max(s2.kalkis_zamani + make_interval(mins => s2.sure_dakika + s2.gecikme_dakika))
                 from sefer s2 where s2.id = any (kalan_rotasyon(s.id))) as rota_bitis,
-               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar
+               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar,
+               (select count(*) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kabin Amiri', 'Kabin Memuru')) as kabin,
+               (select m.min_kabin_memuru from ucak u join ucak_model m on m.id = u.model_id where u.id = s.ucak_id) as min_kabin
         from sefer s where s.id = p_sefer
     ), uygun_ucak as (
         select u.id, u.kuyruk_no, m.ad, m.toplam_koltuk, m.id as model_id
@@ -1397,6 +1660,8 @@ CREATE FUNCTION public.ucak_degisim_adaylari(p_sefer integer) RETURNS TABLE(ucak
         join bakim_durumu bd on bd.ucak_id = u.id
         cross join h
         where u.durum = 'Aktif' and u.id <> h.ucak_id and not bd.ucusa_engel and bd.acheck_kalan > 10
+          -- büyük uçak daha çok kabin görevlisi ister: mevcut kabin ekibi yeni modele yetmeli
+          and m.min_kabin_memuru <= h.kabin
           and not exists (select 1 from bakim_kaydi b where b.ucak_id = u.id and b.bitis is null)
           -- mevcut pilotlar yeni modele yetkili olmalı
           and not exists (select 1 from unnest(h.pilotlar) pl
@@ -1425,7 +1690,8 @@ CREATE FUNCTION public.ucak_degisim_adaylari(p_sefer integer) RETURNS TABLE(ucak
     join lateral (
         select s.id, s.sefer_no, s.kalkis_zamani, hk.kod || '→' || hv.kod as rota,
                (select count(*) from bilet b where b.sefer_id = s.id and b.durum = 'Aktif') as yolcu,
-               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar
+               (select array_agg(se.calisan_id) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kaptan', 'Birinci Subay')) as pilotlar,
+               (select count(*) from sefer_ekibi se where se.sefer_id = s.id and se.gorev in ('Kabin Amiri', 'Kabin Memuru')) as kabin
         from sefer s
         join havalimani hk on hk.id = s.kalkis_id join havalimani hv on hv.id = s.varis_id
         where s.ucak_id = k.id and s.kalkis_id = h.kalkis_id and s.durum = 'Planlandi'
@@ -1433,6 +1699,8 @@ CREATE FUNCTION public.ucak_degisim_adaylari(p_sefer integer) RETURNS TABLE(ucak
           and s.kalkis_zamani between h.kalkis_zamani - interval '2 hours' and h.kalkis_zamani + interval '2 hours'
     ) d on true
     where d.yolcu < coalesce(h.yolcu, 0) and k.toplam_koltuk >= coalesce(h.yolcu, 0)
+      -- takas edilen seferin kabin ekibi de gecikmeli uçağa yetmeli
+      and d.kabin >= h.min_kabin
       -- takas edilen seferin pilotları da gecikmeli uçağın modeline yetkili olmalı
       and not exists (select 1 from unnest(d.pilotlar) pl
                       where not exists (select 1 from pilot_tip_yetkisi t join ucak u on u.model_id = t.model_id
@@ -1589,6 +1857,104 @@ CREATE TABLE public.ariza_kaydi (
 
 
 --
+-- Name: TABLE ariza_kaydi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ariza_kaydi IS 'Arıza bildirimleri; uçuşa engel açık arıza varken uçak kalkamaz';
+
+
+--
+-- Name: COLUMN ariza_kaydi.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN ariza_kaydi.ucak_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.ucak_id IS '→ ucak.id';
+
+
+--
+-- Name: COLUMN ariza_kaydi.sefer_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.sefer_id IS 'Arızanın görüldüğü sefer → sefer.id';
+
+
+--
+-- Name: COLUMN ariza_kaydi.bildiren_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.bildiren_id IS 'Bildiren (pilot / teknisyen) → calisan.id';
+
+
+--
+-- Name: COLUMN ariza_kaydi.bildirim_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.bildirim_zamani IS 'Bildirim anı';
+
+
+--
+-- Name: COLUMN ariza_kaydi.bolum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.bolum IS 'Kabin / Kokpit / Motor / Govde / Elektrik';
+
+
+--
+-- Name: COLUMN ariza_kaydi.kategori; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.kategori IS 'B1 / B2: kapatacak teknisyenin lisansı';
+
+
+--
+-- Name: COLUMN ariza_kaydi.aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.aciklama IS 'Arızanın tarifi';
+
+
+--
+-- Name: COLUMN ariza_kaydi.ucusa_engel; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.ucusa_engel IS 'Uçuşa engel mi (MEL dışı)';
+
+
+--
+-- Name: COLUMN ariza_kaydi.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.durum IS 'Acik / Kapandi (kapandıysa kapatan dolu olmalı)';
+
+
+--
+-- Name: COLUMN ariza_kaydi.kapatan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.kapatan_id IS 'Kapatan teknisyen → calisan.id';
+
+
+--
+-- Name: COLUMN ariza_kaydi.kapanis_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.kapanis_zamani IS 'Kapanış anı';
+
+
+--
+-- Name: COLUMN ariza_kaydi.yapilan_islem; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ariza_kaydi.yapilan_islem IS 'Yapılan onarım';
+
+
+--
 -- Name: ariza_kaydi_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1637,6 +2003,55 @@ CREATE TABLE public.bagaj (
 
 
 --
+-- Name: TABLE bagaj; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bagaj IS 'Bagaj kayıtları (bilet başına bir kayıt)';
+
+
+--
+-- Name: COLUMN bagaj.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bagaj.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN bagaj.bilet_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bagaj.bilet_id IS '→ bilet.id; tekil (bire-bir)';
+
+
+--
+-- Name: COLUMN bagaj.etiket_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bagaj.etiket_no IS 'Bagaj etiketi; tekil';
+
+
+--
+-- Name: COLUMN bagaj.agirlik; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bagaj.agirlik IS 'Ağırlık (kg)';
+
+
+--
+-- Name: COLUMN bagaj.ucret; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bagaj.ucret IS 'Fazla bagaj ücreti (TL)';
+
+
+--
+-- Name: COLUMN bagaj.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bagaj.durum IS 'Alindi / Yuklendi / Teslim / Kayip';
+
+
+--
 -- Name: bagaj_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1668,6 +2083,27 @@ CREATE TABLE public.bakim_araligi (
 
 
 --
+-- Name: TABLE bakim_araligi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bakim_araligi IS 'Zorunlu bakım aralıkları (parametre)';
+
+
+--
+-- Name: COLUMN bakim_araligi.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_araligi.tur IS 'A-check / C-check';
+
+
+--
+-- Name: COLUMN bakim_araligi.aralik_saat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_araligi.aralik_saat IS 'Kaç uçuş saatinde bir yapılır (750 / 7500)';
+
+
+--
 -- Name: ucak; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1688,6 +2124,76 @@ CREATE TABLE public.ucak (
 
 
 --
+-- Name: TABLE ucak; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ucak IS 'Filodaki uçaklar ve bakım sayaçları';
+
+
+--
+-- Name: COLUMN ucak.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN ucak.kuyruk_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.kuyruk_no IS 'Tescil / kuyruk no (TC-AKA); tekil';
+
+
+--
+-- Name: COLUMN ucak.model_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.model_id IS '→ ucak_model.id';
+
+
+--
+-- Name: COLUMN ucak.uretim_yili; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.uretim_yili IS 'Üretim yılı';
+
+
+--
+-- Name: COLUMN ucak.toplam_ucus_saati; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.toplam_ucus_saati IS 'Toplam uçuş saati';
+
+
+--
+-- Name: COLUMN ucak.son_acheck_saati; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.son_acheck_saati IS 'Son A-check yapıldığındaki uçuş saati (her 750 saatte bir)';
+
+
+--
+-- Name: COLUMN ucak.son_bakim_tarihi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.son_bakim_tarihi IS 'Son bakım tarihi';
+
+
+--
+-- Name: COLUMN ucak.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.durum IS 'Aktif / Bakimda / HizmetDisi';
+
+
+--
+-- Name: COLUMN ucak.son_ccheck_saati; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak.son_ccheck_saati IS 'Son C-check yapıldığındaki uçuş saati (her 7500 saatte bir)';
+
+
+--
 -- Name: ucak_model; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1705,6 +2211,69 @@ CREATE TABLE public.ucak_model (
     CONSTRAINT ucak_model_menzil_km_check CHECK ((menzil_km > 0)),
     CONSTRAINT ucak_model_min_kabin_memuru_check CHECK ((min_kabin_memuru >= 1))
 );
+
+
+--
+-- Name: TABLE ucak_model; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ucak_model IS 'Uçak modelleri: koltuk düzeni, menzil, asgari kabin ekibi';
+
+
+--
+-- Name: COLUMN ucak_model.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN ucak_model.marka_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.marka_id IS '→ ucak_marka.id';
+
+
+--
+-- Name: COLUMN ucak_model.ad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.ad IS 'Model adı (A320neo, 737-800 ...)';
+
+
+--
+-- Name: COLUMN ucak_model.business_koltuk; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.business_koltuk IS 'Business koltuk sayısı (6''nın katı)';
+
+
+--
+-- Name: COLUMN ucak_model.ekonomi_koltuk; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.ekonomi_koltuk IS 'Ekonomi koltuk sayısı (6''nın katı)';
+
+
+--
+-- Name: COLUMN ucak_model.toplam_koltuk; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.toplam_koltuk IS 'Toplam koltuk';
+
+
+--
+-- Name: COLUMN ucak_model.menzil_km; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.menzil_km IS 'Menzil (km)';
+
+
+--
+-- Name: COLUMN ucak_model.min_kabin_memuru; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_model.min_kabin_memuru IS 'Uçması için gereken en az kabin görevlisi';
 
 
 --
@@ -1734,6 +2303,13 @@ CREATE VIEW public.bakim_durumu AS
 
 
 --
+-- Name: VIEW bakim_durumu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.bakim_durumu IS 'Uçak başına A/C-check için kalan saat ve uçuşa engel arıza';
+
+
+--
 -- Name: bakim_kaydi; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1751,6 +2327,76 @@ CREATE TABLE public.bakim_kaydi (
     CONSTRAINT bakim_kaydi_kategori_check CHECK (((kategori)::text = ANY ((ARRAY['B1'::character varying, 'B2'::character varying])::text[]))),
     CONSTRAINT bakim_kaydi_tur_check CHECK (((tur)::text = ANY ((ARRAY['Periyodik'::character varying, 'Ariza'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE bakim_kaydi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bakim_kaydi IS 'Bakım kayıtları; bakim_atama: lisanssız teknisyen atanamaz, bakim_kapatma: yetkisiz kapatılamaz';
+
+
+--
+-- Name: COLUMN bakim_kaydi.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN bakim_kaydi.ucak_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.ucak_id IS '→ ucak.id';
+
+
+--
+-- Name: COLUMN bakim_kaydi.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.tur IS 'Periyodik (A/C-check) / Ariza';
+
+
+--
+-- Name: COLUMN bakim_kaydi.baslangic; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.baslangic IS 'Başlangıç tarihi';
+
+
+--
+-- Name: COLUMN bakim_kaydi.bitis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.bitis IS 'Bitiş tarihi; boşsa bakım sürüyor';
+
+
+--
+-- Name: COLUMN bakim_kaydi.teknisyen_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.teknisyen_id IS 'Atanan teknisyen → calisan.id';
+
+
+--
+-- Name: COLUMN bakim_kaydi.aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.aciklama IS 'Yapılacak iş';
+
+
+--
+-- Name: COLUMN bakim_kaydi.kategori; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.kategori IS 'B1 (mekanik) / B2 (elektrik-aviyonik) lisans gereği';
+
+
+--
+-- Name: COLUMN bakim_kaydi.kapatan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bakim_kaydi.kapatan_id IS 'Bakımı kapatan teknisyen → calisan.id';
 
 
 --
@@ -1816,6 +2462,132 @@ CREATE TABLE public.bilet (
 
 
 --
+-- Name: TABLE bilet; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.bilet IS 'Biletler: yolcuyu sefere bağlar (yolcu–sefer çoka-çok ilişkisinin ara tablosu)';
+
+
+--
+-- Name: COLUMN bilet.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN bilet.pnr; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.pnr IS 'Rezervasyon kodu (AKEM82470); tekil';
+
+
+--
+-- Name: COLUMN bilet.sefer_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.sefer_id IS 'Sefer → sefer.id';
+
+
+--
+-- Name: COLUMN bilet.yolcu_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.yolcu_id IS 'Yolcu → yolcu.id (aynı yolcu aynı sefere iki aktif bilet alamaz)';
+
+
+--
+-- Name: COLUMN bilet.sinif; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.sinif IS 'Ekonomi / Business';
+
+
+--
+-- Name: COLUMN bilet.paket; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.paket IS 'Basic / Eco / Flex / Business';
+
+
+--
+-- Name: COLUMN bilet.fiyat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.fiyat IS 'Ödenen fiyat (TL)';
+
+
+--
+-- Name: COLUMN bilet.bagaj_hakki; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.bagaj_hakki IS 'Bagaj hakkı (kg)';
+
+
+--
+-- Name: COLUMN bilet.koltuk_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.koltuk_no IS 'Koltuk (check-in ile verilir; bir koltuğa tek yolcu)';
+
+
+--
+-- Name: COLUMN bilet.kabin_bagaji; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.kabin_bagaji IS 'Kabin bagajı';
+
+
+--
+-- Name: COLUMN bilet.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.durum IS 'Aktif / Iptal';
+
+
+--
+-- Name: COLUMN bilet.iade_tutari; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.iade_tutari IS 'İptalde iade edilen tutar';
+
+
+--
+-- Name: COLUMN bilet.check_in_yapildi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.check_in_yapildi IS 'Check-in yapıldı mı';
+
+
+--
+-- Name: COLUMN bilet.bindi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.bindi IS 'Uçağa bindi mi (boarding)';
+
+
+--
+-- Name: COLUMN bilet.satis_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.satis_zamani IS 'Satış anı';
+
+
+--
+-- Name: COLUMN bilet.iptal_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.iptal_zamani IS 'İptal anı';
+
+
+--
+-- Name: COLUMN bilet.satin_alan; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.bilet.satin_alan IS 'Müşteri hesabıyla alındıysa kullanıcı adı; satış ofisinden ise boş';
+
+
+--
 -- Name: bilet_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1852,6 +2624,62 @@ CREATE TABLE public.calisan (
 
 
 --
+-- Name: TABLE calisan; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.calisan IS 'Bütün personel (pilot, kabin, teknisyen, yer ve ofis çalışanları)';
+
+
+--
+-- Name: COLUMN calisan.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN calisan.ad_soyad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.ad_soyad IS 'Ad soyad';
+
+
+--
+-- Name: COLUMN calisan.departman_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.departman_id IS 'Çalıştığı departman → departman.id';
+
+
+--
+-- Name: COLUMN calisan.unvan; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.unvan IS 'Unvan (Kaptan, Teknisyen, Check-in Görevlisi ...)';
+
+
+--
+-- Name: COLUMN calisan.ise_giris_tarihi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.ise_giris_tarihi IS 'İşe başlama tarihi';
+
+
+--
+-- Name: COLUMN calisan.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.durum IS 'Aktif / Izinli / Raporlu / Ayrildi';
+
+
+--
+-- Name: COLUMN calisan.us_havalimani_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.calisan.us_havalimani_id IS 'Personelin üssü → havalimani.id';
+
+
+--
 -- Name: calisan_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -1881,6 +2709,41 @@ CREATE TABLE public.departman (
     ad character varying(60) NOT NULL,
     sef_id integer
 );
+
+
+--
+-- Name: TABLE departman; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.departman IS 'Şirket birimleri (Yönetim, Uçuş, Kabin, Bakım, Satış ...) ve şefleri';
+
+
+--
+-- Name: COLUMN departman.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.departman.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN departman.kod; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.departman.kod IS 'Kısa kod (ör. YONETIM, BAKIM); tekil';
+
+
+--
+-- Name: COLUMN departman.ad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.departman.ad IS 'Departmanın adı';
+
+
+--
+-- Name: COLUMN departman.sef_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.departman.sef_id IS 'Departman şefi → calisan.id';
 
 
 --
@@ -1917,6 +2780,41 @@ CREATE TABLE public.ekip_checkin (
 
 
 --
+-- Name: TABLE ekip_checkin; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ekip_checkin IS '"Göreve hazırım" bildirimleri; yapılmazsa IOCC alarm verir ve nöbetçi atar';
+
+
+--
+-- Name: COLUMN ekip_checkin.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ekip_checkin.calisan_id IS 'Bildirimi yapan → calisan.id (gün ile birlikte anahtar)';
+
+
+--
+-- Name: COLUMN ekip_checkin.gun; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ekip_checkin.gun IS 'Görev günü (kişi başına günde bir bildirim)';
+
+
+--
+-- Name: COLUMN ekip_checkin.zaman; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ekip_checkin.zaman IS 'Bildirim anı';
+
+
+--
+-- Name: COLUMN ekip_checkin.kaynak; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ekip_checkin.kaynak IS 'Mobil (ekip portalı) / IOCC (elle)';
+
+
+--
 -- Name: otel; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1926,6 +2824,41 @@ CREATE TABLE public.otel (
     adres character varying(150) NOT NULL,
     telefon character varying(20) NOT NULL
 );
+
+
+--
+-- Name: TABLE otel; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.otel IS 'İstanbul dışında gece kalan ekibin oteli; her havalimanında bir otel';
+
+
+--
+-- Name: COLUMN otel.havalimani_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.otel.havalimani_id IS 'Birincil anahtar ve → havalimani.id';
+
+
+--
+-- Name: COLUMN otel.ad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.otel.ad IS 'Otel adı';
+
+
+--
+-- Name: COLUMN otel.adres; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.otel.adres IS 'Adres';
+
+
+--
+-- Name: COLUMN otel.telefon; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.otel.telefon IS 'Otelin telefonu (kişisel veri değil, şifresiz)';
 
 
 --
@@ -1961,6 +2894,139 @@ CREATE TABLE public.sefer (
 
 
 --
+-- Name: TABLE sefer; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sefer IS 'Tek tek uçuşlar: tarih/saat, uçak, kapı, fiyat, durum ve rötar';
+
+
+--
+-- Name: COLUMN sefer.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN sefer.sefer_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.sefer_no IS 'Sefer numarası (AK101)';
+
+
+--
+-- Name: COLUMN sefer.program_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.program_id IS 'Üretildiği tarife → sefer_programi.id';
+
+
+--
+-- Name: COLUMN sefer.kalkis_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.kalkis_id IS 'Kalkış havalimanı → havalimani.id';
+
+
+--
+-- Name: COLUMN sefer.varis_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.varis_id IS 'Varış havalimanı → havalimani.id (kalkışla aynı olamaz)';
+
+
+--
+-- Name: COLUMN sefer.ucak_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.ucak_id IS 'Uçağı → ucak.id';
+
+
+--
+-- Name: COLUMN sefer.kalkis_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.kalkis_zamani IS 'Planlanan kalkış (rötarsız)';
+
+
+--
+-- Name: COLUMN sefer.sure_dakika; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.sure_dakika IS 'Uçuş süresi (dk)';
+
+
+--
+-- Name: COLUMN sefer.kapi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.kapi IS 'Kalkış kapısı';
+
+
+--
+-- Name: COLUMN sefer.fiyat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.fiyat IS 'Ekonomi bilet fiyatı (TL)';
+
+
+--
+-- Name: COLUMN sefer.business_fiyat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.business_fiyat IS 'Business bilet fiyatı (TL), ekonomiden düşük olamaz';
+
+
+--
+-- Name: COLUMN sefer.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.durum IS 'Planlandi / Boarding / Kalkti / Indi / Iptal';
+
+
+--
+-- Name: COLUMN sefer.gecikme_dakika; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.gecikme_dakika IS 'Rötar (dk); gerçek kalkış = kalkis_zamani + gecikme_dakika';
+
+
+--
+-- Name: COLUMN sefer.rotar_kodu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.rotar_kodu IS 'Rötar nedeni kodu';
+
+
+--
+-- Name: COLUMN sefer.rotar_aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.rotar_aciklama IS 'Rötar nedeni ("Zincirleme rötar" = önceki seferden geçti)';
+
+
+--
+-- Name: COLUMN sefer.gercek_kalkis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.gercek_kalkis IS 'Gerçekleşen kalkış anı';
+
+
+--
+-- Name: COLUMN sefer.gercek_inis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.gercek_inis IS 'Gerçekleşen iniş anı';
+
+
+--
+-- Name: COLUMN sefer.varis_kapi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer.varis_kapi IS 'Varış kapısı';
+
+
+--
 -- Name: sefer_ekibi; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1970,6 +3036,34 @@ CREATE TABLE public.sefer_ekibi (
     gorev character varying(14) NOT NULL,
     CONSTRAINT sefer_ekibi_gorev_check CHECK (((gorev)::text = ANY ((ARRAY['Kaptan'::character varying, 'Birinci Subay'::character varying, 'Kabin Amiri'::character varying, 'Kabin Memuru'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE sefer_ekibi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sefer_ekibi IS 'Hangi seferde kim, hangi görevle (çoka-çok); sefer_ekibi_ftl tetikleyicisi FTL ihlalini reddeder';
+
+
+--
+-- Name: COLUMN sefer_ekibi.sefer_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_ekibi.sefer_id IS 'Sefer → sefer.id';
+
+
+--
+-- Name: COLUMN sefer_ekibi.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_ekibi.calisan_id IS 'Ekip üyesi → calisan.id';
+
+
+--
+-- Name: COLUMN sefer_ekibi.gorev; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_ekibi.gorev IS 'Kaptan / Birinci Subay / Kabin Amiri / Kabin Memuru';
 
 
 --
@@ -2015,6 +3109,13 @@ CREATE VIEW public.ekip_gorev_gunu AS
 
 
 --
+-- Name: VIEW ekip_gorev_gunu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.ekip_gorev_gunu IS 'Ekibin görev günleri: rapor saati, check-in, otel ve transfer';
+
+
+--
 -- Name: kabin_memuru; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2025,6 +3126,41 @@ CREATE TABLE public.kabin_memuru (
     diller character varying(100) DEFAULT ''::character varying NOT NULL,
     CONSTRAINT kabin_memuru_rutbe_check CHECK (((rutbe)::text = ANY ((ARRAY['Kabin Amiri'::character varying, 'Kabin Memuru'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE kabin_memuru; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.kabin_memuru IS 'Kabin ekibi bilgileri; calisan tablosunun alt tipi';
+
+
+--
+-- Name: COLUMN kabin_memuru.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kabin_memuru.calisan_id IS 'Birincil anahtar ve → calisan.id';
+
+
+--
+-- Name: COLUMN kabin_memuru.rutbe; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kabin_memuru.rutbe IS 'Kabin Amiri / Kabin Memuru';
+
+
+--
+-- Name: COLUMN kabin_memuru.sertifika_bitis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kabin_memuru.sertifika_bitis IS 'Kabin sertifikasının bitişi';
+
+
+--
+-- Name: COLUMN kabin_memuru.diller; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kabin_memuru.diller IS 'Konuştuğu yabancı diller';
 
 
 --
@@ -2043,6 +3179,62 @@ CREATE TABLE public.pilot (
     CONSTRAINT pilot_rutbe_check CHECK (((rutbe)::text = ANY ((ARRAY['Kaptan'::character varying, 'Birinci Subay'::character varying])::text[]))),
     CONSTRAINT pilot_toplam_ucus_saati_check CHECK ((toplam_ucus_saati >= (0)::numeric))
 );
+
+
+--
+-- Name: TABLE pilot; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.pilot IS 'Pilot bilgileri; calisan tablosunun alt tipi (anahtar = calisan_id)';
+
+
+--
+-- Name: COLUMN pilot.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.calisan_id IS 'Birincil anahtar ve → calisan.id';
+
+
+--
+-- Name: COLUMN pilot.rutbe; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.rutbe IS 'Kaptan / Birinci Subay';
+
+
+--
+-- Name: COLUMN pilot.lisans_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.lisans_no IS 'Pilot lisans numarası; tekil';
+
+
+--
+-- Name: COLUMN pilot.lisans_turu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.lisans_turu IS 'ATPL (havayolu) / CPL (ticari)';
+
+
+--
+-- Name: COLUMN pilot.saglik_rapor_bitis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.saglik_rapor_bitis IS 'Sağlık raporunun bitişi; geçmişse görev verilmez';
+
+
+--
+-- Name: COLUMN pilot.son_egitim_tarihi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.son_egitim_tarihi IS 'Son simülatör / tazeleme eğitimi';
+
+
+--
+-- Name: COLUMN pilot.toplam_ucus_saati; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot.toplam_ucus_saati IS 'Kariyer boyunca toplam uçuş saati';
 
 
 --
@@ -2072,6 +3264,13 @@ CREATE VIEW public.ftl_durumu AS
 
 
 --
+-- Name: VIEW ftl_durumu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.ftl_durumu IS 'Her ekip üyesinin günlük görev süresi, dinlenmesi, 7/28/365 gün toplamları ve FTL ihlali';
+
+
+--
 -- Name: gelir_onay; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2089,8 +3288,99 @@ CREATE TABLE public.gelir_onay (
     karar_veren_id integer,
     karar_zamani timestamp without time zone,
     CONSTRAINT gelir_onay_durum_check CHECK (((durum)::text = ANY ((ARRAY['Bekliyor'::character varying, 'Onaylandi'::character varying, 'Reddedildi'::character varying])::text[]))),
-    CONSTRAINT gelir_onay_tur_check CHECK (((tur)::text = ANY ((ARRAY['Fiyat'::character varying, 'Ucak'::character varying, 'Talep'::character varying, 'Sezon'::character varying, 'Tarife'::character varying])::text[])))
+    CONSTRAINT gelir_onay_tur_check CHECK (((tur)::text = ANY ((ARRAY['Fiyat'::character varying, 'Ucak'::character varying, 'Talep'::character varying, 'Sezon'::character varying, 'SezonSil'::character varying, 'Tarife'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE gelir_onay; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.gelir_onay IS 'Gelir birimi istekleri; admin onaylayınca gelir_karar() uygular';
+
+
+--
+-- Name: COLUMN gelir_onay.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN gelir_onay.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.tur IS 'Fiyat / Ucak / Talep / Sezon / SezonSil / Tarife';
+
+
+--
+-- Name: COLUMN gelir_onay.hedef_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.hedef_id IS 'Değişecek kayıt (sefer_programi.id ya da sezon_tarifesi.id)';
+
+
+--
+-- Name: COLUMN gelir_onay.konu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.konu IS 'Ne değişiyor';
+
+
+--
+-- Name: COLUMN gelir_onay.eski; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.eski IS 'Şimdiki değer';
+
+
+--
+-- Name: COLUMN gelir_onay.yeni; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.yeni IS 'İstenen değer';
+
+
+--
+-- Name: COLUMN gelir_onay.veri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.veri IS 'Onaylanınca uygulanacak değerler (JSON)';
+
+
+--
+-- Name: COLUMN gelir_onay.isteyen_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.isteyen_id IS 'İsteyen → calisan.id';
+
+
+--
+-- Name: COLUMN gelir_onay.istek_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.istek_zamani IS 'İstek anı';
+
+
+--
+-- Name: COLUMN gelir_onay.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.durum IS 'Bekliyor / Onaylandi / Reddedildi';
+
+
+--
+-- Name: COLUMN gelir_onay.karar_veren_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.karar_veren_id IS 'Karar veren admin → calisan.id';
+
+
+--
+-- Name: COLUMN gelir_onay.karar_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.gelir_onay.karar_zamani IS 'Karar anı';
 
 
 --
@@ -2126,6 +3416,34 @@ CREATE TABLE public.hat_talebi (
 
 
 --
+-- Name: TABLE hat_talebi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.hat_talebi IS 'Hattın günlük baz talebi (tarifedeki uçuş başına bir kayıt)';
+
+
+--
+-- Name: COLUMN hat_talebi.program_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.hat_talebi.program_id IS 'Birincil anahtar ve → sefer_programi.id';
+
+
+--
+-- Name: COLUMN hat_talebi.gunluk_talep; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.hat_talebi.gunluk_talep IS 'Günde beklenen yolcu';
+
+
+--
+-- Name: COLUMN hat_talebi.guncelleme; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.hat_talebi.guncelleme IS 'Son güncelleme';
+
+
+--
 -- Name: havalimani; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2136,6 +3454,48 @@ CREATE TABLE public.havalimani (
     sehir character varying(50) NOT NULL,
     ulke character varying(50) DEFAULT 'Türkiye'::character varying NOT NULL
 );
+
+
+--
+-- Name: TABLE havalimani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.havalimani IS 'Havalimanları';
+
+
+--
+-- Name: COLUMN havalimani.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.havalimani.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN havalimani.kod; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.havalimani.kod IS 'IATA kodu (IST, ESB ...); tekil';
+
+
+--
+-- Name: COLUMN havalimani.ad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.havalimani.ad IS 'Havalimanı adı';
+
+
+--
+-- Name: COLUMN havalimani.sehir; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.havalimani.sehir IS 'Şehir';
+
+
+--
+-- Name: COLUMN havalimani.ulke; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.havalimani.ulke IS 'Ülke; Türkiye dışı ise dış hat sayılır';
 
 
 --
@@ -2173,6 +3533,13 @@ SELECT
 
 
 --
+-- Name: VIEW iocc_alarm; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.iocc_alarm IS 'IOCC alarmları: check-in yok, eksik ekip, FTL, bakım, kapı çakışması, rötar, özel talep';
+
+
+--
 -- Name: iocc_olay; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2183,6 +3550,48 @@ CREATE TABLE public.iocc_olay (
     sefer_id integer,
     aciklama character varying(300) NOT NULL
 );
+
+
+--
+-- Name: TABLE iocc_olay; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.iocc_olay IS 'IOCC operasyon günlüğü: rötar, uçak değişimi, ekip takası, yedek atama';
+
+
+--
+-- Name: COLUMN iocc_olay.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.iocc_olay.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN iocc_olay.zaman; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.iocc_olay.zaman IS 'Olay anı';
+
+
+--
+-- Name: COLUMN iocc_olay.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.iocc_olay.tur IS 'Rotar / Ucak Degisimi / Ekip Takasi / Yedek Atandi / Yedek Yok ...';
+
+
+--
+-- Name: COLUMN iocc_olay.sefer_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.iocc_olay.sefer_id IS 'İlgili sefer → sefer.id';
+
+
+--
+-- Name: COLUMN iocc_olay.aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.iocc_olay.aciklama IS 'Ne olduğu';
 
 
 --
@@ -2226,6 +3635,76 @@ CREATE TABLE public.izin (
 
 
 --
+-- Name: TABLE izin; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.izin IS 'İzin talepleri; onaylanınca uçucunun görevleri izin_onayla() ile devredilir';
+
+
+--
+-- Name: COLUMN izin.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN izin.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.calisan_id IS 'İzni isteyen → calisan.id';
+
+
+--
+-- Name: COLUMN izin.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.tur IS 'Yillik / Rapor / Mazeret / Egitim';
+
+
+--
+-- Name: COLUMN izin.baslangic; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.baslangic IS 'İznin ilk günü';
+
+
+--
+-- Name: COLUMN izin.bitis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.bitis IS 'İznin son günü (başlangıçtan önce olamaz)';
+
+
+--
+-- Name: COLUMN izin.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.durum IS 'Bekliyor / Onaylandi / Reddedildi';
+
+
+--
+-- Name: COLUMN izin.aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.aciklama IS 'Çalışanın notu';
+
+
+--
+-- Name: COLUMN izin.talep_zamani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.talep_zamani IS 'Talebin girildiği an';
+
+
+--
+-- Name: COLUMN izin.onaylayan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.izin.onaylayan_id IS 'Onaylayan / reddeden şef → calisan.id';
+
+
+--
 -- Name: izin_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -2254,6 +3733,34 @@ CREATE TABLE public.kapi (
     kod character varying(5) NOT NULL,
     dis_hat boolean NOT NULL
 );
+
+
+--
+-- Name: TABLE kapi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.kapi IS 'Havalimanı kapıları; kapi_ata() seferlere kapı dağıtır';
+
+
+--
+-- Name: COLUMN kapi.havalimani_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kapi.havalimani_id IS '→ havalimani.id (kod ile birlikte anahtar)';
+
+
+--
+-- Name: COLUMN kapi.kod; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kapi.kod IS 'Kapı kodu (A1, B4 ...)';
+
+
+--
+-- Name: COLUMN kapi.dis_hat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kapi.dis_hat IS 'Dış hat (pasaport kontrollü) kapısı mı';
 
 
 --
@@ -2320,6 +3827,13 @@ UNION ALL
 
 
 --
+-- Name: VIEW kapi_ihtiyaci; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.kapi_ihtiyaci IS 'Seferlerin kapı kullanım aralıkları';
+
+
+--
 -- Name: kapi_cakismasi; Type: VIEW; Schema: public; Owner: -
 --
 
@@ -2336,6 +3850,13 @@ CREATE VIEW public.kapi_cakismasi AS
 
 
 --
+-- Name: VIEW kapi_cakismasi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.kapi_cakismasi IS 'Aynı kapıya aynı anda düşen seferler';
+
+
+--
 -- Name: kullanici; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2346,6 +3867,48 @@ CREATE TABLE public.kullanici (
     sifre_hash character varying(100) NOT NULL,
     aktif boolean DEFAULT true NOT NULL
 );
+
+
+--
+-- Name: TABLE kullanici; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.kullanici IS 'Programa giriş hesapları; her hesap bir çalışana aittir (bire-bir)';
+
+
+--
+-- Name: COLUMN kullanici.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kullanici.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN kullanici.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kullanici.calisan_id IS 'Hesabın sahibi → calisan.id (tekil: bir çalışanın tek hesabı olur)';
+
+
+--
+-- Name: COLUMN kullanici.kullanici_adi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kullanici.kullanici_adi IS 'Giriş adı; tekil';
+
+
+--
+-- Name: COLUMN kullanici.sifre_hash; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kullanici.sifre_hash IS 'Şifrenin BCrypt özeti; şifrenin kendisi saklanmaz, geri çözülemez';
+
+
+--
+-- Name: COLUMN kullanici.aktif; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.kullanici.aktif IS 'Hesap açık mı';
 
 
 --
@@ -2379,6 +3942,27 @@ CREATE TABLE public.pilot_tip_yetkisi (
 
 
 --
+-- Name: TABLE pilot_tip_yetkisi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.pilot_tip_yetkisi IS 'Pilotun uçabildiği uçak modelleri (çoka-çok bağlantı tablosu)';
+
+
+--
+-- Name: COLUMN pilot_tip_yetkisi.pilot_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot_tip_yetkisi.pilot_id IS 'Pilot → pilot.calisan_id';
+
+
+--
+-- Name: COLUMN pilot_tip_yetkisi.model_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.pilot_tip_yetkisi.model_id IS 'Yetkili olduğu model → ucak_model.id';
+
+
+--
 -- Name: rotar_maliyet; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2390,16 +3974,31 @@ CREATE TABLE public.rotar_maliyet (
 
 
 --
--- Name: sadakat; Type: TABLE; Schema: public; Owner: -
+-- Name: TABLE rotar_maliyet; Type: COMMENT; Schema: public; Owner: -
 --
 
-CREATE TABLE public.sadakat (
-    yolcu_id integer NOT NULL,
-    mil integer DEFAULT 0 NOT NULL,
-    seviye character varying(8) DEFAULT 'Classic'::character varying NOT NULL,
-    CONSTRAINT sadakat_mil_check CHECK ((mil >= 0)),
-    CONSTRAINT sadakat_seviye_check CHECK (((seviye)::text = ANY ((ARRAY['Classic'::character varying, 'Elite'::character varying, 'Plus'::character varying])::text[])))
-);
+COMMENT ON TABLE public.rotar_maliyet IS 'Rötar maliyet parametreleri; rotar_etkisi() okur';
+
+
+--
+-- Name: COLUMN rotar_maliyet.kalem; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rotar_maliyet.kalem IS 'Otel / Ikram / Tazminat Ic Hat / Tazminat Dis Hat / Asgari Aktarma Suresi';
+
+
+--
+-- Name: COLUMN rotar_maliyet.tutar; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rotar_maliyet.tutar IS 'Tutar (TL) ya da süre (dk)';
+
+
+--
+-- Name: COLUMN rotar_maliyet.aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.rotar_maliyet.aciklama IS 'Kalemin açıklaması';
 
 
 --
@@ -2451,6 +4050,111 @@ CREATE TABLE public.sefer_programi (
 
 
 --
+-- Name: TABLE sefer_programi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sefer_programi IS 'Haftalık tarife: her gün tekrarlanan uçuş; gerçek seferler buradan üretilir';
+
+
+--
+-- Name: COLUMN sefer_programi.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN sefer_programi.sefer_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.sefer_no IS 'Sefer numarası (AK101); tekil';
+
+
+--
+-- Name: COLUMN sefer_programi.kalkis_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.kalkis_id IS 'Kalkış havalimanı → havalimani.id';
+
+
+--
+-- Name: COLUMN sefer_programi.varis_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.varis_id IS 'Varış havalimanı → havalimani.id';
+
+
+--
+-- Name: COLUMN sefer_programi.model_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.model_id IS 'Bu hatta kullanılacak model → ucak_model.id';
+
+
+--
+-- Name: COLUMN sefer_programi.tercih_ucak_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.tercih_ucak_id IS 'Tercih edilen uçak → ucak.id (boş olabilir)';
+
+
+--
+-- Name: COLUMN sefer_programi.kalkis_saati; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.kalkis_saati IS 'Kalkış saati';
+
+
+--
+-- Name: COLUMN sefer_programi.sure_dakika; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.sure_dakika IS 'Uçuş süresi (dk)';
+
+
+--
+-- Name: COLUMN sefer_programi.gunler; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.gunler IS 'Uçulan günler: 1=Pzt ... 7=Paz (1234567 = her gün)';
+
+
+--
+-- Name: COLUMN sefer_programi.gecerlilik_bas; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.gecerlilik_bas IS 'Tarifenin başladığı tarih';
+
+
+--
+-- Name: COLUMN sefer_programi.gecerlilik_bit; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.gecerlilik_bit IS 'Tarifenin bittiği tarih';
+
+
+--
+-- Name: COLUMN sefer_programi.fiyat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.fiyat IS 'Ekonomi taban fiyatı (TL); sezon çarpanıyla sefere yansır';
+
+
+--
+-- Name: COLUMN sefer_programi.business_fiyat; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.business_fiyat IS 'Business taban fiyatı (TL)';
+
+
+--
+-- Name: COLUMN sefer_programi.aktif; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sefer_programi.aktif IS 'Tarife kullanımda mı';
+
+
+--
 -- Name: sefer_programi_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -2488,6 +4192,55 @@ CREATE TABLE public.sezon_tarifesi (
 
 
 --
+-- Name: TABLE sezon_tarifesi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.sezon_tarifesi IS 'Sezonlar: tarih aralığında fiyat ve talep çarpanı';
+
+
+--
+-- Name: COLUMN sezon_tarifesi.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sezon_tarifesi.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN sezon_tarifesi.ad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sezon_tarifesi.ad IS 'Sezon adı';
+
+
+--
+-- Name: COLUMN sezon_tarifesi.baslangic; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sezon_tarifesi.baslangic IS 'Başlangıç tarihi';
+
+
+--
+-- Name: COLUMN sezon_tarifesi.bitis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sezon_tarifesi.bitis IS 'Bitiş tarihi';
+
+
+--
+-- Name: COLUMN sezon_tarifesi.carpan; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sezon_tarifesi.carpan IS 'Fiyat çarpanı (0,5 – 3)';
+
+
+--
+-- Name: COLUMN sezon_tarifesi.talep_carpani; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.sezon_tarifesi.talep_carpani IS 'Talep tahmini çarpanı';
+
+
+--
 -- Name: sezon_tarifesi_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -2508,40 +4261,6 @@ ALTER SEQUENCE public.sezon_tarifesi_id_seq OWNED BY public.sezon_tarifesi.id;
 
 
 --
--- Name: sikayet; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.sikayet (
-    id integer NOT NULL,
-    yolcu_id integer NOT NULL,
-    konu character varying(300) NOT NULL,
-    durum character varying(11) DEFAULT 'Acik'::character varying NOT NULL,
-    tarih timestamp without time zone DEFAULT now() NOT NULL,
-    CONSTRAINT sikayet_durum_check CHECK (((durum)::text = ANY ((ARRAY['Acik'::character varying, 'Inceleniyor'::character varying, 'Kapandi'::character varying])::text[])))
-);
-
-
---
--- Name: sikayet_id_seq; Type: SEQUENCE; Schema: public; Owner: -
---
-
-CREATE SEQUENCE public.sikayet_id_seq
-    AS integer
-    START WITH 1
-    INCREMENT BY 1
-    NO MINVALUE
-    NO MAXVALUE
-    CACHE 1;
-
-
---
--- Name: sikayet_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
---
-
-ALTER SEQUENCE public.sikayet_id_seq OWNED BY public.sikayet.id;
-
-
---
 -- Name: standby; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2557,6 +4276,69 @@ CREATE TABLE public.standby (
     CONSTRAINT standby_durum_check CHECK (((durum)::text = ANY (ARRAY[('Bekliyor'::character varying)::text, ('Gorevlendirildi'::character varying)::text]))),
     CONSTRAINT standby_yer_check CHECK (((yer)::text = ANY ((ARRAY['Havalimani'::character varying, 'Ev'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE standby; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.standby IS 'Nöbetçi (yedek) ekip; standby_planla() oluşturur, standby_devreye_al() göreve çağırır';
+
+
+--
+-- Name: COLUMN standby.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN standby.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.calisan_id IS 'Nöbetçi → calisan.id';
+
+
+--
+-- Name: COLUMN standby.tarih; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.tarih IS 'Nöbet günü';
+
+
+--
+-- Name: COLUMN standby.yer; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.yer IS 'Havalimani (hemen hazır) / Ev';
+
+
+--
+-- Name: COLUMN standby.baslangic; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.baslangic IS 'Nöbetin başladığı saat';
+
+
+--
+-- Name: COLUMN standby.bitis; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.bitis IS 'Nöbetin bittiği saat';
+
+
+--
+-- Name: COLUMN standby.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.durum IS 'Bekliyor / Gorevlendirildi';
+
+
+--
+-- Name: COLUMN standby.sefer_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.standby.sefer_id IS 'Göreve çağrıldığı sefer → sefer.id';
 
 
 --
@@ -2580,6 +4362,41 @@ ALTER SEQUENCE public.standby_id_seq OWNED BY public.standby.id;
 
 
 --
+-- Name: tablo_aciklamalari; Type: VIEW; Schema: public; Owner: -
+--
+
+CREATE VIEW public.tablo_aciklamalari AS
+ SELECT tablo,
+    sutun,
+    tip,
+    aciklama
+   FROM ( SELECT c.relname AS tablo,
+            0 AS sira,
+            '(tablo)'::name AS sutun,
+            ''::text AS tip,
+            COALESCE(obj_description(c.oid, 'pg_class'::name), ''::text) AS aciklama
+           FROM pg_class c
+          WHERE ((c.relnamespace = ('public'::regnamespace)::oid) AND (c.relkind = 'r'::"char"))
+        UNION ALL
+         SELECT c.relname,
+            a.attnum,
+            a.attname,
+            format_type(a.atttypid, a.atttypmod) AS format_type,
+            COALESCE(col_description(c.oid, (a.attnum)::integer), ''::text) AS "coalesce"
+           FROM (pg_class c
+             JOIN pg_attribute a ON (((a.attrelid = c.oid) AND (a.attnum > 0) AND (NOT a.attisdropped))))
+          WHERE ((c.relnamespace = ('public'::regnamespace)::oid) AND (c.relkind = 'r'::"char"))) x
+  ORDER BY tablo, sira;
+
+
+--
+-- Name: VIEW tablo_aciklamalari; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON VIEW public.tablo_aciklamalari IS 'Bütün tablo ve sütun açıklamaları tek listede: select * from tablo_aciklamalari;';
+
+
+--
 -- Name: teknisyen_yetkisi; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2591,6 +4408,48 @@ CREATE TABLE public.teknisyen_yetkisi (
     gecerlilik date NOT NULL,
     CONSTRAINT teknisyen_yetkisi_kategori_check CHECK (((kategori)::text = ANY ((ARRAY['B1'::character varying, 'B2'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE teknisyen_yetkisi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.teknisyen_yetkisi IS 'Teknisyen lisansları: hangi modelde B1 / B2 çalışabilir';
+
+
+--
+-- Name: COLUMN teknisyen_yetkisi.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.teknisyen_yetkisi.calisan_id IS 'Teknisyen → calisan.id';
+
+
+--
+-- Name: COLUMN teknisyen_yetkisi.model_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.teknisyen_yetkisi.model_id IS 'Model → ucak_model.id';
+
+
+--
+-- Name: COLUMN teknisyen_yetkisi.kategori; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.teknisyen_yetkisi.kategori IS 'B1 (mekanik) / B2 (elektrik-aviyonik)';
+
+
+--
+-- Name: COLUMN teknisyen_yetkisi.lisans_no; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.teknisyen_yetkisi.lisans_no IS 'Lisans numarası';
+
+
+--
+-- Name: COLUMN teknisyen_yetkisi.gecerlilik; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.teknisyen_yetkisi.gecerlilik IS 'Lisansın geçerlilik bitişi';
 
 
 --
@@ -2621,6 +4480,27 @@ CREATE TABLE public.ucak_marka (
     id integer NOT NULL,
     ad character varying(50) NOT NULL
 );
+
+
+--
+-- Name: TABLE ucak_marka; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.ucak_marka IS 'Uçak üreticileri (Airbus, Boeing)';
+
+
+--
+-- Name: COLUMN ucak_marka.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_marka.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN ucak_marka.ad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.ucak_marka.ad IS 'Marka adı; tekil';
 
 
 --
@@ -2678,6 +4558,48 @@ CREATE TABLE public.vardiya (
 
 
 --
+-- Name: TABLE vardiya; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.vardiya IS 'Yer personelinin vardiyaları; vardiya_kural tetikleyicisi dinlenme kuralını denetler';
+
+
+--
+-- Name: COLUMN vardiya.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.vardiya.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN vardiya.calisan_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.vardiya.calisan_id IS 'Vardiyadaki çalışan → calisan.id';
+
+
+--
+-- Name: COLUMN vardiya.tarih; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.vardiya.tarih IS 'Vardiya günü';
+
+
+--
+-- Name: COLUMN vardiya.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.vardiya.tur IS 'Sabah / Aksam / Gece';
+
+
+--
+-- Name: COLUMN vardiya.gorev_yeri; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.vardiya.gorev_yeri IS 'Görev yeri (check-in bankosu, kapı, hangar ...)';
+
+
+--
 -- Name: vardiya_id_seq; Type: SEQUENCE; Schema: public; Owner: -
 --
 
@@ -2703,12 +4625,53 @@ ALTER SEQUENCE public.vardiya_id_seq OWNED BY public.vardiya.id;
 
 CREATE TABLE public.yolcu (
     id integer NOT NULL,
-    tc character(11) NOT NULL,
+    tc bytea NOT NULL,
     ad_soyad character varying(100) NOT NULL,
-    telefon character varying(15) NOT NULL,
-    kara_liste boolean DEFAULT false NOT NULL,
-    CONSTRAINT yolcu_tc_check CHECK ((tc ~ '^[1-9][0-9]{10}$'::text))
+    telefon bytea NOT NULL,
+    kara_liste boolean DEFAULT false NOT NULL
 );
+
+
+--
+-- Name: TABLE yolcu; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.yolcu IS 'Yolcular. TC ve telefon AES-256 ile şifreli; okumak için: set akem.anahtar = ''AKEM-Jet-2026-kisisel-veri''; select coz(tc), coz(telefon) from yolcu;';
+
+
+--
+-- Name: COLUMN yolcu.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN yolcu.tc; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu.tc IS 'ŞİFRELİ T.C. kimlik no (bytea). Çözmek: önce set akem.anahtar = ''AKEM-Jet-2026-kisisel-veri''; sonra coz(tc). Aramak: where tc = tc_sifrele(''12345678901''). Tekil.';
+
+
+--
+-- Name: COLUMN yolcu.ad_soyad; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu.ad_soyad IS 'Ad soyad';
+
+
+--
+-- Name: COLUMN yolcu.telefon; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu.telefon IS 'ŞİFRELİ telefon (bytea). Çözmek: set akem.anahtar = ''AKEM-Jet-2026-kisisel-veri''; select coz(telefon) from yolcu;';
+
+
+--
+-- Name: COLUMN yolcu.kara_liste; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu.kara_liste IS 'Kara listede mi (bilet kesilmez, check-in ve biniş yapılamaz)';
 
 
 --
@@ -2746,6 +4709,62 @@ CREATE TABLE public.yolcu_talebi (
     CONSTRAINT yolcu_talebi_durum_check CHECK (((durum)::text = ANY ((ARRAY['Bekliyor'::character varying, 'Karsilandi'::character varying, 'Reddedildi'::character varying])::text[]))),
     CONSTRAINT yolcu_talebi_tur_check CHECK (((tur)::text = ANY ((ARRAY['Tekerlekli sandalye'::character varying, 'Özel yemek'::character varying, 'Refakatsiz çocuk'::character varying, 'Evcil hayvan'::character varying, 'Görme/işitme engelli'::character varying, 'Medikal ekipman'::character varying, 'Diğer'::character varying])::text[])))
 );
+
+
+--
+-- Name: TABLE yolcu_talebi; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.yolcu_talebi IS 'Özel yolcu talepleri; kalkışa 24 saatten az kaldığında IOCC alarm verir';
+
+
+--
+-- Name: COLUMN yolcu_talebi.id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.id IS 'Birincil anahtar';
+
+
+--
+-- Name: COLUMN yolcu_talebi.bilet_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.bilet_id IS '→ bilet.id';
+
+
+--
+-- Name: COLUMN yolcu_talebi.tur; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.tur IS 'Tekerlekli sandalye / Özel yemek / Refakatsiz çocuk / Evcil hayvan ...';
+
+
+--
+-- Name: COLUMN yolcu_talebi.aciklama; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.aciklama IS 'Ayrıntı';
+
+
+--
+-- Name: COLUMN yolcu_talebi.durum; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.durum IS 'Bekliyor / Karsilandi / Reddedildi';
+
+
+--
+-- Name: COLUMN yolcu_talebi.olusturma; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.olusturma IS 'Talebin girildiği an';
+
+
+--
+-- Name: COLUMN yolcu_talebi.olusturan; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.yolcu_talebi.olusturan IS 'Talebi giren kullanıcı';
 
 
 --
@@ -2864,13 +4883,6 @@ ALTER TABLE ONLY public.sefer_programi ALTER COLUMN id SET DEFAULT nextval('publ
 --
 
 ALTER TABLE ONLY public.sezon_tarifesi ALTER COLUMN id SET DEFAULT nextval('public.sezon_tarifesi_id_seq'::regclass);
-
-
---
--- Name: sikayet id; Type: DEFAULT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sikayet ALTER COLUMN id SET DEFAULT nextval('public.sikayet_id_seq'::regclass);
 
 
 --
@@ -3211,6 +5223,7 @@ COPY public.bagaj (id, bilet_id, etiket_no, agirlik, ucret, durum) FROM stdin;
 24754	82466	AK124754	15.0	0.00	Alindi
 24755	82468	AK124755	15.0	0.00	Alindi
 24802	82500	AK124802	30.0	0.00	Alindi
+24803	82502	AK124803	32.0	4800.00	Alindi
 \.
 
 
@@ -3350,7 +5363,10 @@ COPY public.bilet (id, pnr, sefer_id, yolcu_id, sinif, paket, fiyat, bagaj_hakki
 82153	AKEM82153	3377	6321	Ekonomi	Eco	3900.00	20	\N	8 kg	Aktif	0.00	f	f	2026-12-18 14:31:47.355483	\N	\N
 80200	AKEM80200	3324	396	Ekonomi	Basic	1250.00	0	3E	8 kg	Aktif	0.00	t	t	2026-12-09 11:00:00	\N	\N
 82500	AKEM82500	1370	1	Business	Business	1650.00	30	1A	8 kg	Aktif	0.00	t	t	2026-12-20 16:02:44.134938	\N	\N
+82501	AKEM82501	1380	6634	Business	Business	10500.00	30	\N	8 kg	Aktif	0.00	f	f	2026-12-20 20:14:45.54748	\N	musteri
+82503	AKEM82503	3342	6636	Ekonomi	Basic	1600.00	0	\N	8 kg	Aktif	0.00	f	f	2026-12-21 16:40:47.690301	\N	musteri
 82154	AKEM82154	3330	6322	Ekonomi	Basic	1650.00	0	7C	8 kg	Aktif	0.00	t	f	2026-12-20 14:33:23.953874	\N	\N
+82502	AKEM82502	1380	6635	Ekonomi	Basic	4200.00	0	3F	8 kg	Aktif	0.00	t	t	2026-12-20 20:21:28.082418	\N	\N
 80302	AKEM80302	3298	1	Business	Business	4000.00	30	\N	8 kg	Aktif	0.00	f	f	2026-12-08 07:45:00	\N	\N
 80305	AKEM80305	3314	162	Business	Business	4000.00	30	\N	8 kg	Aktif	0.00	f	f	2026-12-09 07:45:00	\N	\N
 82155	AKEM82155	1389	6323	Ekonomi	Flex	1300.00	25	6F	8 kg	Aktif	0.00	t	f	2026-12-20 14:34:01.861208	\N	\N
@@ -4138,6 +6154,12 @@ COPY public.calisan (id, ad_soyad, departman_id, unvan, ise_giris_tarihi, durum,
 508	Doruk Karakaya	4	Kabin Memuru	2026-12-01	Aktif	1
 509	Koray Pekcan	4	Kabin Memuru	2026-12-01	Aktif	1
 510	Burcu Tanrıverdi	12	Gelir Yönetimi ve Network Planlama Uzmanı	2025-03-01	Aktif	\N
+511	Onur Yalçın	3	Kaptan Pilot	2024-03-01	Aktif	1
+512	Kaan Erdem	3	Birinci Subay	2024-03-01	Aktif	1
+513	Bora Tekin	3	Birinci Subay	2024-03-01	Aktif	1
+514	Cem Aksu	3	Kaptan Pilot	2024-03-01	Aktif	1
+515	Ece Karaca	3	Birinci Subay	2024-03-01	Aktif	1
+516	Deniz Ünal	3	Birinci Subay	2024-03-01	Aktif	1
 \.
 
 
@@ -4173,6 +6195,384 @@ COPY public.ekip_checkin (calisan_id, gun, zaman, kaynak) FROM stdin;
 102	2026-12-20	2026-12-20 15:54:35.232826	IOCC
 123	2026-12-20	2026-12-20 15:54:35.232826	IOCC
 45	2026-12-20	2026-12-20 15:54:35.232826	IOCC
+4	2026-12-21	2026-12-20 20:30:30.503452	Mobil
+17	2026-12-21	2026-12-21 05:15:00	Mobil
+17	2026-12-22	2026-12-22 06:00:00	Mobil
+18	2026-12-23	2026-12-23 03:30:00	Mobil
+18	2026-12-24	2026-12-24 03:30:00	Mobil
+22	2026-12-21	2026-12-21 11:00:00	Mobil
+22	2026-12-22	2026-12-22 16:30:00	Mobil
+22	2026-12-23	2026-12-23 15:00:00	Mobil
+23	2026-12-21	2026-12-21 11:00:00	Mobil
+23	2026-12-22	2026-12-22 16:30:00	Mobil
+23	2026-12-23	2026-12-23 14:00:00	Mobil
+24	2026-12-21	2026-12-21 05:00:00	Mobil
+24	2026-12-22	2026-12-22 16:30:00	Mobil
+24	2026-12-23	2026-12-23 14:00:00	Mobil
+24	2026-12-24	2026-12-24 15:00:00	Mobil
+27	2026-12-21	2026-12-21 03:30:00	Mobil
+27	2026-12-23	2026-12-23 15:00:00	Mobil
+27	2026-12-24	2026-12-24 15:00:00	Mobil
+28	2026-12-22	2026-12-22 03:30:00	Mobil
+28	2026-12-23	2026-12-23 15:00:00	Mobil
+28	2026-12-24	2026-12-24 15:00:00	Mobil
+29	2026-12-21	2026-12-21 15:00:00	Mobil
+29	2026-12-22	2026-12-22 15:00:00	Mobil
+29	2026-12-24	2026-12-24 04:00:00	Mobil
+30	2026-12-21	2026-12-21 15:00:00	Mobil
+30	2026-12-22	2026-12-22 15:00:00	Mobil
+30	2026-12-24	2026-12-24 05:30:00	Mobil
+31	2026-12-21	2026-12-21 04:00:00	Mobil
+31	2026-12-22	2026-12-22 03:30:00	Mobil
+31	2026-12-23	2026-12-23 04:00:00	Mobil
+31	2026-12-24	2026-12-24 14:00:00	Mobil
+32	2026-12-22	2026-12-22 04:00:00	Mobil
+32	2026-12-23	2026-12-23 04:00:00	Mobil
+32	2026-12-24	2026-12-24 04:00:00	Mobil
+33	2026-12-22	2026-12-22 04:00:00	Mobil
+34	2026-12-21	2026-12-21 04:00:00	Mobil
+34	2026-12-23	2026-12-23 14:00:00	Mobil
+34	2026-12-24	2026-12-24 14:00:00	Mobil
+35	2026-12-21	2026-12-21 14:00:00	Mobil
+35	2026-12-22	2026-12-22 14:00:00	Mobil
+35	2026-12-23	2026-12-23 14:00:00	Mobil
+35	2026-12-24	2026-12-24 16:30:00	Mobil
+36	2026-12-21	2026-12-21 14:00:00	Mobil
+36	2026-12-23	2026-12-23 04:45:00	Mobil
+36	2026-12-24	2026-12-24 06:00:00	Mobil
+37	2026-12-21	2026-12-21 11:00:00	Mobil
+37	2026-12-23	2026-12-23 04:45:00	Mobil
+37	2026-12-24	2026-12-24 05:30:00	Mobil
+38	2026-12-21	2026-12-21 11:00:00	Mobil
+38	2026-12-22	2026-12-22 14:00:00	Mobil
+38	2026-12-24	2026-12-24 04:45:00	Mobil
+39	2026-12-21	2026-12-21 05:00:00	Mobil
+39	2026-12-22	2026-12-22 11:00:00	Mobil
+39	2026-12-24	2026-12-24 04:45:00	Mobil
+40	2026-12-21	2026-12-21 05:00:00	Mobil
+40	2026-12-22	2026-12-22 11:00:00	Mobil
+40	2026-12-24	2026-12-24 11:00:00	Mobil
+41	2026-12-21	2026-12-21 04:45:00	Mobil
+41	2026-12-22	2026-12-22 04:45:00	Mobil
+41	2026-12-23	2026-12-23 11:00:00	Mobil
+41	2026-12-24	2026-12-24 11:00:00	Mobil
+42	2026-12-21	2026-12-21 05:30:00	Mobil
+42	2026-12-22	2026-12-22 05:00:00	Mobil
+42	2026-12-23	2026-12-23 11:00:00	Mobil
+43	2026-12-22	2026-12-22 05:00:00	Mobil
+43	2026-12-23	2026-12-23 05:00:00	Mobil
+43	2026-12-24	2026-12-24 05:00:00	Mobil
+44	2026-12-22	2026-12-22 04:45:00	Mobil
+44	2026-12-23	2026-12-23 05:00:00	Mobil
+44	2026-12-24	2026-12-24 05:00:00	Mobil
+45	2026-12-22	2026-12-22 05:45:00	Mobil
+45	2026-12-23	2026-12-23 04:30:00	Mobil
+45	2026-12-24	2026-12-24 04:30:00	Mobil
+46	2026-12-22	2026-12-22 04:30:00	Mobil
+47	2026-12-23	2026-12-23 16:30:00	Mobil
+47	2026-12-24	2026-12-24 16:30:00	Mobil
+48	2026-12-23	2026-12-23 04:30:00	Mobil
+49	2026-12-23	2026-12-23 05:45:00	Mobil
+50	2026-12-21	2026-12-21 16:30:00	Mobil
+50	2026-12-23	2026-12-23 16:30:00	Mobil
+51	2026-12-23	2026-12-23 06:00:00	Mobil
+51	2026-12-24	2026-12-24 05:45:00	Mobil
+52	2026-12-21	2026-12-21 05:45:00	Mobil
+52	2026-12-24	2026-12-24 04:30:00	Mobil
+53	2026-12-21	2026-12-21 06:00:00	Mobil
+53	2026-12-24	2026-12-24 06:00:00	Mobil
+54	2026-12-21	2026-12-21 06:00:00	Mobil
+54	2026-12-22	2026-12-22 16:30:00	Mobil
+54	2026-12-24	2026-12-24 16:30:00	Mobil
+55	2026-12-21	2026-12-21 16:30:00	Mobil
+55	2026-12-22	2026-12-22 14:00:00	Mobil
+56	2026-12-22	2026-12-22 05:45:00	Mobil
+56	2026-12-23	2026-12-23 05:45:00	Mobil
+57	2026-12-21	2026-12-21 04:30:00	Mobil
+57	2026-12-22	2026-12-22 04:30:00	Mobil
+57	2026-12-23	2026-12-23 14:00:00	Mobil
+58	2026-12-21	2026-12-21 14:00:00	Mobil
+58	2026-12-23	2026-12-23 06:00:00	Mobil
+58	2026-12-24	2026-12-24 05:45:00	Mobil
+59	2026-12-21	2026-12-21 05:45:00	Mobil
+59	2026-12-22	2026-12-22 16:30:00	Mobil
+59	2026-12-24	2026-12-24 14:00:00	Mobil
+60	2026-12-21	2026-12-21 04:30:00	Mobil
+60	2026-12-22	2026-12-22 06:00:00	Mobil
+60	2026-12-24	2026-12-24 06:00:00	Mobil
+61	2026-12-21	2026-12-21 06:00:00	Mobil
+61	2026-12-22	2026-12-22 05:15:00	Mobil
+61	2026-12-24	2026-12-24 05:15:00	Mobil
+62	2026-12-23	2026-12-23 05:15:00	Mobil
+62	2026-12-24	2026-12-24 06:00:00	Mobil
+63	2026-12-22	2026-12-22 06:00:00	Mobil
+63	2026-12-23	2026-12-23 06:00:00	Mobil
+64	2026-12-23	2026-12-23 06:00:00	Mobil
+65	2026-12-23	2026-12-23 05:15:00	Mobil
+65	2026-12-24	2026-12-24 06:00:00	Mobil
+66	2026-12-22	2026-12-22 05:15:00	Mobil
+66	2026-12-24	2026-12-24 05:15:00	Mobil
+67	2026-12-21	2026-12-21 06:00:00	Mobil
+67	2026-12-22	2026-12-22 05:15:00	Mobil
+67	2026-12-23	2026-12-23 06:00:00	Mobil
+67	2026-12-24	2026-12-24 04:45:00	Mobil
+68	2026-12-21	2026-12-21 14:00:00	Mobil
+68	2026-12-22	2026-12-22 14:00:00	Mobil
+68	2026-12-23	2026-12-23 14:00:00	Mobil
+68	2026-12-24	2026-12-24 14:00:00	Mobil
+69	2026-12-21	2026-12-21 06:00:00	Mobil
+69	2026-12-22	2026-12-22 05:30:00	Mobil
+69	2026-12-23	2026-12-23 05:00:00	Mobil
+69	2026-12-24	2026-12-24 11:00:00	Mobil
+70	2026-12-21	2026-12-21 06:00:00	Mobil
+70	2026-12-22	2026-12-22 05:45:00	Mobil
+70	2026-12-23	2026-12-23 04:45:00	Mobil
+70	2026-12-24	2026-12-24 05:00:00	Mobil
+71	2026-12-21	2026-12-21 16:30:00	Mobil
+71	2026-12-22	2026-12-22 16:30:00	Mobil
+71	2026-12-23	2026-12-23 16:30:00	Mobil
+71	2026-12-24	2026-12-24 16:30:00	Mobil
+72	2026-12-22	2026-12-22 03:30:00	Mobil
+72	2026-12-23	2026-12-23 03:30:00	Mobil
+72	2026-12-24	2026-12-24 03:30:00	Mobil
+73	2026-12-21	2026-12-21 03:30:00	Mobil
+73	2026-12-22	2026-12-22 06:00:00	Mobil
+73	2026-12-23	2026-12-23 05:15:00	Mobil
+73	2026-12-24	2026-12-24 06:00:00	Mobil
+74	2026-12-22	2026-12-22 06:00:00	Mobil
+74	2026-12-23	2026-12-23 05:30:00	Mobil
+74	2026-12-24	2026-12-24 05:15:00	Mobil
+75	2026-12-21	2026-12-21 15:00:00	Mobil
+75	2026-12-23	2026-12-23 05:45:00	Mobil
+76	2026-12-21	2026-12-21 04:00:00	Mobil
+76	2026-12-22	2026-12-22 15:00:00	Mobil
+76	2026-12-23	2026-12-23 15:00:00	Mobil
+77	2026-12-21	2026-12-21 14:00:00	Mobil
+77	2026-12-22	2026-12-22 14:00:00	Mobil
+77	2026-12-23	2026-12-23 14:00:00	Mobil
+78	2026-12-21	2026-12-21 04:30:00	Mobil
+78	2026-12-22	2026-12-22 04:00:00	Mobil
+78	2026-12-23	2026-12-23 06:00:00	Mobil
+78	2026-12-24	2026-12-24 05:30:00	Mobil
+79	2026-12-21	2026-12-21 16:30:00	Mobil
+79	2026-12-22	2026-12-22 16:30:00	Mobil
+79	2026-12-24	2026-12-24 15:00:00	Mobil
+80	2026-12-21	2026-12-21 04:45:00	Mobil
+80	2026-12-22	2026-12-22 06:00:00	Mobil
+81	2026-12-22	2026-12-22 04:30:00	Mobil
+81	2026-12-23	2026-12-23 04:00:00	Mobil
+81	2026-12-24	2026-12-24 04:00:00	Mobil
+82	2026-12-22	2026-12-22 04:45:00	Mobil
+82	2026-12-23	2026-12-23 04:30:00	Mobil
+82	2026-12-24	2026-12-24 14:00:00	Mobil
+83	2026-12-22	2026-12-22 04:30:00	Mobil
+83	2026-12-23	2026-12-23 03:30:00	Mobil
+83	2026-12-24	2026-12-24 03:30:00	Mobil
+84	2026-12-22	2026-12-22 04:30:00	Mobil
+84	2026-12-23	2026-12-23 03:30:00	Mobil
+84	2026-12-24	2026-12-24 03:30:00	Mobil
+85	2026-12-22	2026-12-22 04:30:00	Mobil
+85	2026-12-23	2026-12-23 04:00:00	Mobil
+85	2026-12-24	2026-12-24 15:00:00	Mobil
+87	2026-12-21	2026-12-21 05:00:00	Mobil
+87	2026-12-23	2026-12-23 04:00:00	Mobil
+87	2026-12-24	2026-12-24 15:00:00	Mobil
+88	2026-12-23	2026-12-23 04:00:00	Mobil
+88	2026-12-24	2026-12-24 04:00:00	Mobil
+89	2026-12-21	2026-12-21 03:30:00	Mobil
+89	2026-12-22	2026-12-22 03:30:00	Mobil
+89	2026-12-23	2026-12-23 03:30:00	Mobil
+89	2026-12-24	2026-12-24 04:00:00	Mobil
+90	2026-12-21	2026-12-21 05:00:00	Mobil
+90	2026-12-23	2026-12-23 14:00:00	Mobil
+90	2026-12-24	2026-12-24 14:00:00	Mobil
+91	2026-12-22	2026-12-22 04:45:00	Mobil
+91	2026-12-23	2026-12-23 04:30:00	Mobil
+91	2026-12-24	2026-12-24 04:00:00	Mobil
+92	2026-12-21	2026-12-21 14:00:00	Mobil
+92	2026-12-24	2026-12-24 14:00:00	Mobil
+93	2026-12-21	2026-12-21 14:00:00	Mobil
+93	2026-12-22	2026-12-22 14:00:00	Mobil
+93	2026-12-24	2026-12-24 14:00:00	Mobil
+94	2026-12-21	2026-12-21 03:30:00	Mobil
+94	2026-12-22	2026-12-22 03:30:00	Mobil
+94	2026-12-23	2026-12-23 04:30:00	Mobil
+94	2026-12-24	2026-12-24 04:30:00	Mobil
+95	2026-12-21	2026-12-21 05:00:00	Mobil
+95	2026-12-22	2026-12-22 11:00:00	Mobil
+95	2026-12-23	2026-12-23 16:30:00	Mobil
+95	2026-12-24	2026-12-24 16:30:00	Mobil
+96	2026-12-21	2026-12-21 05:30:00	Mobil
+96	2026-12-22	2026-12-22 11:00:00	Mobil
+96	2026-12-23	2026-12-23 16:30:00	Mobil
+97	2026-12-21	2026-12-21 03:30:00	Mobil
+97	2026-12-22	2026-12-22 04:45:00	Mobil
+97	2026-12-23	2026-12-23 04:30:00	Mobil
+97	2026-12-24	2026-12-24 04:30:00	Mobil
+98	2026-12-24	2026-12-24 03:30:00	Mobil
+99	2026-12-21	2026-12-21 15:00:00	Mobil
+99	2026-12-22	2026-12-22 11:00:00	Mobil
+99	2026-12-23	2026-12-23 16:30:00	Mobil
+99	2026-12-24	2026-12-24 16:30:00	Mobil
+100	2026-12-21	2026-12-21 15:00:00	Mobil
+100	2026-12-22	2026-12-22 15:00:00	Mobil
+100	2026-12-23	2026-12-23 15:00:00	Mobil
+100	2026-12-24	2026-12-24 16:30:00	Mobil
+101	2026-12-21	2026-12-21 05:30:00	Mobil
+101	2026-12-22	2026-12-22 05:00:00	Mobil
+101	2026-12-24	2026-12-24 04:30:00	Mobil
+102	2026-12-21	2026-12-21 15:00:00	Mobil
+102	2026-12-22	2026-12-22 15:00:00	Mobil
+102	2026-12-23	2026-12-23 11:00:00	Mobil
+102	2026-12-24	2026-12-24 11:00:00	Mobil
+103	2026-12-21	2026-12-21 04:00:00	Mobil
+103	2026-12-22	2026-12-22 03:30:00	Mobil
+103	2026-12-23	2026-12-23 04:45:00	Mobil
+103	2026-12-24	2026-12-24 04:45:00	Mobil
+104	2026-12-21	2026-12-21 04:00:00	Mobil
+104	2026-12-22	2026-12-22 15:00:00	Mobil
+104	2026-12-23	2026-12-23 11:00:00	Mobil
+105	2026-12-21	2026-12-21 05:30:00	Mobil
+105	2026-12-22	2026-12-22 05:00:00	Mobil
+105	2026-12-23	2026-12-23 11:00:00	Mobil
+106	2026-12-21	2026-12-21 05:30:00	Mobil
+106	2026-12-22	2026-12-22 05:00:00	Mobil
+106	2026-12-23	2026-12-23 05:00:00	Mobil
+107	2026-12-21	2026-12-21 05:45:00	Mobil
+108	2026-12-21	2026-12-21 05:45:00	Mobil
+108	2026-12-22	2026-12-22 04:45:00	Mobil
+108	2026-12-23	2026-12-23 04:45:00	Mobil
+109	2026-12-21	2026-12-21 05:45:00	Mobil
+109	2026-12-22	2026-12-22 05:00:00	Mobil
+109	2026-12-23	2026-12-23 05:00:00	Mobil
+110	2026-12-21	2026-12-21 06:00:00	Mobil
+110	2026-12-22	2026-12-22 05:30:00	Mobil
+110	2026-12-23	2026-12-23 05:00:00	Mobil
+111	2026-12-22	2026-12-22 05:30:00	Mobil
+111	2026-12-23	2026-12-23 05:00:00	Mobil
+111	2026-12-24	2026-12-24 11:00:00	Mobil
+112	2026-12-22	2026-12-22 05:30:00	Mobil
+112	2026-12-23	2026-12-23 05:30:00	Mobil
+112	2026-12-24	2026-12-24 11:00:00	Mobil
+113	2026-12-21	2026-12-21 06:00:00	Mobil
+113	2026-12-22	2026-12-22 05:30:00	Mobil
+113	2026-12-23	2026-12-23 05:30:00	Mobil
+113	2026-12-24	2026-12-24 05:00:00	Mobil
+114	2026-12-21	2026-12-21 06:00:00	Mobil
+114	2026-12-22	2026-12-22 05:45:00	Mobil
+114	2026-12-23	2026-12-23 04:45:00	Mobil
+114	2026-12-24	2026-12-24 04:45:00	Mobil
+115	2026-12-21	2026-12-21 14:00:00	Mobil
+115	2026-12-23	2026-12-23 05:30:00	Mobil
+115	2026-12-24	2026-12-24 05:00:00	Mobil
+116	2026-12-21	2026-12-21 06:00:00	Mobil
+116	2026-12-23	2026-12-23 05:30:00	Mobil
+116	2026-12-24	2026-12-24 05:00:00	Mobil
+117	2026-12-21	2026-12-21 04:00:00	Mobil
+117	2026-12-22	2026-12-22 05:45:00	Mobil
+117	2026-12-23	2026-12-23 05:45:00	Mobil
+117	2026-12-24	2026-12-24 04:45:00	Mobil
+118	2026-12-21	2026-12-21 14:00:00	Mobil
+118	2026-12-22	2026-12-22 14:00:00	Mobil
+118	2026-12-23	2026-12-23 14:00:00	Mobil
+118	2026-12-24	2026-12-24 14:00:00	Mobil
+119	2026-12-21	2026-12-21 14:00:00	Mobil
+119	2026-12-22	2026-12-22 14:00:00	Mobil
+119	2026-12-23	2026-12-23 14:00:00	Mobil
+119	2026-12-24	2026-12-24 14:00:00	Mobil
+120	2026-12-21	2026-12-21 14:00:00	Mobil
+120	2026-12-22	2026-12-22 16:30:00	Mobil
+120	2026-12-24	2026-12-24 05:00:00	Mobil
+121	2026-12-21	2026-12-21 06:00:00	Mobil
+121	2026-12-22	2026-12-22 05:45:00	Mobil
+121	2026-12-24	2026-12-24 05:30:00	Mobil
+122	2026-12-21	2026-12-21 06:00:00	Mobil
+122	2026-12-22	2026-12-22 06:00:00	Mobil
+122	2026-12-24	2026-12-24 05:30:00	Mobil
+123	2026-12-21	2026-12-21 16:30:00	Mobil
+123	2026-12-22	2026-12-22 16:30:00	Mobil
+123	2026-12-24	2026-12-24 05:30:00	Mobil
+124	2026-12-21	2026-12-21 16:30:00	Mobil
+124	2026-12-22	2026-12-22 16:30:00	Mobil
+124	2026-12-24	2026-12-24 05:30:00	Mobil
+125	2026-12-21	2026-12-21 16:30:00	Mobil
+125	2026-12-23	2026-12-23 05:45:00	Mobil
+125	2026-12-24	2026-12-24 05:45:00	Mobil
+126	2026-12-21	2026-12-21 04:30:00	Mobil
+126	2026-12-22	2026-12-22 06:00:00	Mobil
+126	2026-12-23	2026-12-23 05:45:00	Mobil
+127	2026-12-21	2026-12-21 04:30:00	Mobil
+127	2026-12-22	2026-12-22 06:00:00	Mobil
+127	2026-12-23	2026-12-23 06:00:00	Mobil
+128	2026-12-21	2026-12-21 04:30:00	Mobil
+128	2026-12-22	2026-12-22 06:00:00	Mobil
+128	2026-12-23	2026-12-23 06:00:00	Mobil
+129	2026-12-21	2026-12-21 16:30:00	Mobil
+129	2026-12-23	2026-12-23 06:00:00	Mobil
+129	2026-12-24	2026-12-24 05:45:00	Mobil
+130	2026-12-21	2026-12-21 16:30:00	Mobil
+130	2026-12-23	2026-12-23 14:00:00	Mobil
+130	2026-12-24	2026-12-24 14:00:00	Mobil
+131	2026-12-21	2026-12-21 16:30:00	Mobil
+131	2026-12-23	2026-12-23 06:00:00	Mobil
+131	2026-12-24	2026-12-24 05:45:00	Mobil
+132	2026-12-22	2026-12-22 04:00:00	Mobil
+132	2026-12-23	2026-12-23 06:00:00	Mobil
+132	2026-12-24	2026-12-24 06:00:00	Mobil
+133	2026-12-21	2026-12-21 04:45:00	Mobil
+133	2026-12-22	2026-12-22 04:00:00	Mobil
+133	2026-12-23	2026-12-23 06:00:00	Mobil
+134	2026-12-21	2026-12-21 04:45:00	Mobil
+134	2026-12-22	2026-12-22 04:00:00	Mobil
+134	2026-12-23	2026-12-23 16:30:00	Mobil
+135	2026-12-21	2026-12-21 11:00:00	Mobil
+135	2026-12-22	2026-12-22 14:00:00	Mobil
+135	2026-12-23	2026-12-23 16:30:00	Mobil
+136	2026-12-21	2026-12-21 04:45:00	Mobil
+136	2026-12-22	2026-12-22 14:00:00	Mobil
+136	2026-12-23	2026-12-23 16:30:00	Mobil
+159	2026-12-22	2026-12-22 06:00:00	Mobil
+440	2026-12-21	2026-12-21 04:45:00	Mobil
+440	2026-12-23	2026-12-23 05:30:00	Mobil
+441	2026-12-21	2026-12-21 16:30:00	Mobil
+441	2026-12-23	2026-12-23 06:00:00	Mobil
+442	2026-12-21	2026-12-21 06:00:00	Mobil
+443	2026-12-22	2026-12-22 05:30:00	Mobil
+444	2026-12-22	2026-12-22 06:00:00	Mobil
+445	2026-12-22	2026-12-22 14:00:00	Mobil
+446	2026-12-23	2026-12-23 14:00:00	Mobil
+447	2026-12-24	2026-12-24 14:00:00	Mobil
+450	2026-12-21	2026-12-21 05:15:00	Mobil
+451	2026-12-21	2026-12-21 06:00:00	Mobil
+452	2026-12-22	2026-12-22 06:00:00	Mobil
+453	2026-12-21	2026-12-21 05:30:00	Mobil
+453	2026-12-23	2026-12-23 05:30:00	Mobil
+454	2026-12-21	2026-12-21 16:30:00	Mobil
+454	2026-12-23	2026-12-23 06:00:00	Mobil
+455	2026-12-21	2026-12-21 06:00:00	Mobil
+455	2026-12-22	2026-12-22 16:30:00	Mobil
+455	2026-12-24	2026-12-24 06:00:00	Mobil
+456	2026-12-22	2026-12-22 05:30:00	Mobil
+456	2026-12-23	2026-12-23 16:30:00	Mobil
+457	2026-12-22	2026-12-22 06:00:00	Mobil
+458	2026-12-21	2026-12-21 14:00:00	Mobil
+464	2026-12-23	2026-12-23 06:00:00	Mobil
+465	2026-12-24	2026-12-24 05:45:00	Mobil
+466	2026-12-24	2026-12-24 06:00:00	Mobil
+467	2026-12-24	2026-12-24 06:00:00	Mobil
+477	2026-12-21	2026-12-21 11:00:00	Mobil
+478	2026-12-21	2026-12-21 05:00:00	Mobil
+479	2026-12-21	2026-12-21 05:15:00	Mobil
+479	2026-12-24	2026-12-24 04:30:00	Mobil
+480	2026-12-22	2026-12-22 06:00:00	Mobil
+481	2026-12-24	2026-12-24 06:00:00	Mobil
+482	2026-12-24	2026-12-24 06:00:00	Mobil
+483	2026-12-24	2026-12-24 06:00:00	Mobil
+484	2026-12-24	2026-12-24 06:00:00	Mobil
+485	2026-12-24	2026-12-24 06:00:00	Mobil
+486	2026-12-24	2026-12-24 16:30:00	Mobil
+487	2026-12-24	2026-12-24 16:30:00	Mobil
+488	2026-12-24	2026-12-24 16:30:00	Mobil
 \.
 
 
@@ -4182,6 +6582,7 @@ COPY public.ekip_checkin (calisan_id, gun, zaman, kaynak) FROM stdin;
 
 COPY public.gelir_onay (id, tur, hedef_id, konu, eski, yeni, veri, isteyen_id, istek_zamani, durum, karar_veren_id, karar_zamani) FROM stdin;
 1	Sezon	5	Sezon: yaz	yaz: 18.12.2026 – 18.01.2027, fiyat ×1.00, talep ×1.00	yaz: 18.12.2026 – 18.01.2027, fiyat ×3.00, talep ×3.00	{"ad": "yaz", "bas": "2026-12-18", "bit": "2027-01-18", "talep": 3.00, "carpan": 3.00}	510	2026-12-20 16:44:05.373607	Onaylandi	1	2026-12-20 16:44:24.797324
+2	Sezon	5	Sezon: yaz	yaz: 18.12.2026 – 18.01.2027, fiyat ×3.00, talep ×3.00	yaz: 18.12.2026 – 18.01.2027, fiyat ×1.00, talep ×1.00	{"ad": "yaz", "bas": "2026-12-18", "bit": "2027-01-18", "talep": 1.00, "carpan": 1.00}	510	2026-12-21 17:07:39.440791	Onaylandi	1	2026-12-21 17:07:51.44
 \.
 
 
@@ -4287,6 +6688,8 @@ COPY public.iocc_olay (id, zaman, tur, sefer_id, aciklama) FROM stdin;
 23	2026-12-20 15:56:37.913571	Rotar	1370	120 dk rötar kaydedildi (hava muhallefeti). Zincirleme etkilenen sefer: 1
 24	2026-12-20 16:00:31.098723	Ekip Degisimi	3327	Ebru Aksoy yerine Beril Oral (Kabin Memuru).
 25	2026-12-20 16:10:40.877213	Rotar	1370	0 dk rötar kaydedildi (neden belirtilmedi). Zincirleme etkilenen sefer: 1
+26	2026-12-20 20:17:50.875503	Rotar	1371	30 dk rötar kaydedildi (Operasyon Kontrol). Zincirleme etkilenen sefer: 1
+27	2026-12-20 20:19:22.352723	Rotar	1378	120 dk rötar kaydedildi (hava muhalefeti). Zincirleme etkilenen sefer: 0
 \.
 
 
@@ -4828,6 +7231,12 @@ COPY public.pilot (calisan_id, rutbe, lisans_no, lisans_turu, saglik_rapor_bitis
 462	Birinci Subay	TR-CPL-3023	CPL	2027-09-30	2026-11-15	1900.0
 463	Birinci Subay	TR-CPL-3024	CPL	2027-09-30	2026-11-15	1900.0
 14	Kaptan	TR-ATPL-1002	ATPL	2027-01-15	2026-09-01	9800.0
+511	Kaptan	TR-ATPL-2101	ATPL	2027-09-30	2026-11-15	9800.0
+512	Birinci Subay	TR-CPL-3104	CPL	2027-09-30	2026-11-15	1600.0
+513	Birinci Subay	TR-CPL-3102	CPL	2027-09-30	2026-11-15	1750.0
+514	Kaptan	TR-ATPL-2102	ATPL	2027-09-30	2026-11-15	8600.0
+515	Birinci Subay	TR-CPL-3101	CPL	2027-09-30	2026-11-15	2100.0
+516	Birinci Subay	TR-CPL-3103	CPL	2027-09-30	2026-11-15	2400.0
 \.
 
 
@@ -4941,6 +7350,18 @@ COPY public.pilot_tip_yetkisi (pilot_id, model_id) FROM stdin;
 461	3
 462	4
 463	4
+511	1
+511	2
+512	1
+512	2
+513	1
+513	2
+514	1
+514	2
+515	1
+515	2
+516	1
+516	2
 \.
 
 
@@ -4954,14 +7375,6 @@ Ikram	400.00	2 saati aşan bekleyişte yolcu başı yemek
 Tazminat Ic Hat	3700.00	SHY-Yolcu: iç hat 100 EUR karşılığı
 Tazminat Dis Hat	9250.00	SHY-Yolcu: dış hat 250 EUR karşılığı
 Asgari Aktarma Suresi	60.00	Dakika: aktarma için gereken en kısa süre
-\.
-
-
---
--- Data for Name: sadakat; Type: TABLE DATA; Schema: public; Owner: -
---
-
-COPY public.sadakat (yolcu_id, mil, seviye) FROM stdin;
 \.
 
 
@@ -5112,36 +7525,11 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3310	AK603	64	1	24	20	2026-12-19 19:30:00	95	C1	1600.00	3900.00	Indi	0	\N		2026-12-19 19:30:00	2026-12-19 21:05:00	A1
 3322	AK804	76	26	1	24	2026-12-19 16:20:00	75	A6	1550.00	3800.00	Indi	0	\N		2026-12-19 16:20:00	2026-12-19 17:35:00	A1
 3319	AK803	73	1	26	24	2026-12-19 14:15:00	75	B3	1550.00	3800.00	Indi	0	\N		2026-12-19 14:15:00	2026-12-19 15:30:00	A6
-1387	AK102	2	3	1	1	2026-12-21 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3356	AK406	78	3	2	25	2026-12-21 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-3355	AK405	77	2	3	25	2026-12-21 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1394	AK104	4	3	1	1	2026-12-21 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1392	AK103	3	1	3	1	2026-12-21 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1406	AK106	6	3	1	1	2026-12-21 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1402	AK105	5	1	3	1	2026-12-21 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3371	AK405	77	2	3	25	2026-12-22 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1424	AK104	4	3	1	1	2026-12-22 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1422	AK103	3	1	3	1	2026-12-22 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1436	AK106	6	3	1	1	2026-12-22 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1431	AK105	5	1	3	1	2026-12-22 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1382	AK101	1	1	3	1	2026-12-21 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1592	AK101	1	1	3	1	2026-12-28 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1622	AK101	1	1	3	1	2026-12-29 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1652	AK101	1	1	3	1	2026-12-30 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1682	AK101	1	1	3	1	2026-12-31 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1712	AK101	1	1	3	1	2027-01-01 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1742	AK101	1	1	3	1	2027-01-02 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1477	AK102	2	3	1	1	2026-12-24 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3404	AK406	78	3	2	25	2026-12-24 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-3403	AK405	77	2	3	25	2026-12-24 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1484	AK104	4	3	1	1	2026-12-24 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1482	AK103	3	1	3	1	2026-12-24 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1496	AK106	6	3	1	1	2026-12-24 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1491	AK105	5	1	3	1	2026-12-24 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1507	AK102	2	3	1	1	2026-12-25 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3420	AK406	78	3	2	25	2026-12-25 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-3419	AK405	77	2	3	25	2026-12-25 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1514	AK104	4	3	1	1	2026-12-25 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
 1327	AK102	2	3	1	1	2026-12-19 08:50:00	70	A1	1450.00	3600.00	Indi	0	\N		2026-12-19 08:50:00	2026-12-19 10:00:00	A10
 1322	AK101	1	1	3	1	2026-12-19 07:00:00	70	A4	1450.00	3600.00	Indi	0	\N		2026-12-19 07:00:00	2026-12-19 08:10:00	A1
 3324	AK406	78	3	2	25	2026-12-19 11:00:00	75	A1	1250.00	1250.00	Indi	0	\N		2026-12-19 11:00:00	2026-12-19 12:15:00	A1
@@ -5152,24 +7540,6 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1802	AK101	1	1	3	1	2027-01-04 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1832	AK101	1	1	3	1	2027-01-05 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1892	AK101	1	1	3	1	2027-01-07 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1512	AK103	3	1	3	1	2026-12-25 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1526	AK106	6	3	1	1	2026-12-25 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1521	AK105	5	1	3	1	2026-12-25 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1537	AK102	2	3	1	1	2026-12-26 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3436	AK406	78	3	2	25	2026-12-26 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-3435	AK405	77	2	3	25	2026-12-26 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1544	AK104	4	3	1	1	2026-12-26 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1542	AK103	3	1	3	1	2026-12-26 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1556	AK106	6	3	1	1	2026-12-26 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1551	AK105	5	1	3	1	2026-12-26 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1567	AK102	2	3	1	1	2026-12-27 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3452	AK406	78	3	2	25	2026-12-27 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-3451	AK405	77	2	3	25	2026-12-27 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1574	AK104	4	3	1	1	2026-12-27 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1604	AK104	4	3	1	1	2026-12-28 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1602	AK103	3	1	3	1	2026-12-28 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1616	AK106	6	3	1	1	2026-12-28 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1611	AK105	5	1	3	1	2026-12-28 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
 1627	AK102	2	3	1	1	2026-12-29 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
 3484	AK406	78	3	2	25	2026-12-29 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
 3483	AK405	77	2	3	25	2026-12-29 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
@@ -5249,22 +7619,6 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1962	AK103	3	1	3	1	2027-01-09 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
 1976	AK106	6	3	1	1	2027-01-09 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
 1971	AK105	5	1	3	1	2027-01-09 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1389	AK202	8	4	1	2	2026-12-21 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1383	AK201	7	1	4	2	2026-12-21 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1397	AK504	24	4	1	6	2026-12-21 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1393	AK503	23	1	4	6	2026-12-21 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1398	AK204	10	4	1	2	2026-12-21 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1396	AK203	9	1	4	2	2026-12-21 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1409	AK206	12	4	1	2	2026-12-21 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1407	AK205	11	1	4	2	2026-12-21 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1419	AK202	8	4	1	2	2026-12-22 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1413	AK201	7	1	4	2	2026-12-22 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1427	AK504	24	4	1	6	2026-12-22 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1423	AK503	23	1	4	6	2026-12-22 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1428	AK204	10	4	1	2	2026-12-22 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1425	AK203	9	1	4	2	2026-12-22 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1439	AK206	12	4	1	2	2026-12-22 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1437	AK205	11	1	4	2	2026-12-22 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 1319	AK206	12	4	1	2	2026-12-18 21:20:00	65	A1	1400.00	3400.00	Indi	0	\N		2026-12-18 21:20:00	2026-12-18 22:25:00	A1
 1329	AK202	8	4	1	2	2026-12-19 09:20:00	65	A1	1300.00	3200.00	Indi	0	\N		2026-12-19 09:20:00	2026-12-19 10:25:00	A1
 1323	AK201	7	1	4	2	2026-12-19 07:30:00	65	A1	1300.00	3200.00	Indi	0	\N		2026-12-19 07:30:00	2026-12-19 08:35:00	A1
@@ -5273,46 +7627,6 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1338	AK204	10	4	1	2	2026-12-19 14:50:00	65	A1	1250.00	3100.00	Indi	0	\N		2026-12-19 14:50:00	2026-12-19 15:55:00	A1
 1335	AK203	9	1	4	2	2026-12-19 13:00:00	65	A10	1250.00	3100.00	Indi	0	\N		2026-12-19 13:00:00	2026-12-19 14:05:00	A1
 1349	AK206	12	4	1	2	2026-12-19 21:20:00	65	A1	1400.00	3400.00	Indi	0	\N		2026-12-19 21:20:00	2026-12-19 22:25:00	A1
-1479	AK202	8	4	1	2	2026-12-24 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1473	AK201	7	1	4	2	2026-12-24 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1487	AK504	24	4	1	6	2026-12-24 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1483	AK503	23	1	4	6	2026-12-24 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1488	AK204	10	4	1	2	2026-12-24 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1486	AK203	9	1	4	2	2026-12-24 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1499	AK206	12	4	1	2	2026-12-24 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1497	AK205	11	1	4	2	2026-12-24 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1509	AK202	8	4	1	2	2026-12-25 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1503	AK201	7	1	4	2	2026-12-25 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1517	AK504	24	4	1	6	2026-12-25 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1513	AK503	23	1	4	6	2026-12-25 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1518	AK204	10	4	1	2	2026-12-25 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1516	AK203	9	1	4	2	2026-12-25 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1529	AK206	12	4	1	2	2026-12-25 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1527	AK205	11	1	4	2	2026-12-25 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1539	AK202	8	4	1	2	2026-12-26 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1533	AK201	7	1	4	2	2026-12-26 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1547	AK504	24	4	1	6	2026-12-26 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1543	AK503	23	1	4	6	2026-12-26 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1548	AK204	10	4	1	2	2026-12-26 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1546	AK203	9	1	4	2	2026-12-26 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1559	AK206	12	4	1	2	2026-12-26 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1557	AK205	11	1	4	2	2026-12-26 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1569	AK202	8	4	1	2	2026-12-27 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1563	AK201	7	1	4	2	2026-12-27 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1577	AK504	24	4	1	6	2026-12-27 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1573	AK503	23	1	4	6	2026-12-27 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1578	AK204	10	4	1	2	2026-12-27 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1576	AK203	9	1	4	2	2026-12-27 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1589	AK206	12	4	1	2	2026-12-27 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1587	AK205	11	1	4	2	2026-12-27 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1599	AK202	8	4	1	2	2026-12-28 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1593	AK201	7	1	4	2	2026-12-28 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1607	AK504	24	4	1	6	2026-12-28 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1603	AK503	23	1	4	6	2026-12-28 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1608	AK204	10	4	1	2	2026-12-28 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1605	AK203	9	1	4	2	2026-12-28 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1619	AK206	12	4	1	2	2026-12-28 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1617	AK205	11	1	4	2	2026-12-28 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 1629	AK202	8	4	1	2	2026-12-29 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
 1623	AK201	7	1	4	2	2026-12-29 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
 1637	AK504	24	4	1	6	2026-12-29 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
@@ -5409,54 +7723,6 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1966	AK203	9	1	4	2	2027-01-09 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
 1979	AK206	12	4	1	2	2027-01-09 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 1977	AK205	11	1	4	2	2027-01-09 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1416	AK502	22	5	1	6	2026-12-22 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1411	AK501	21	1	5	6	2026-12-22 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1420	AK302	14	5	1	3	2026-12-22 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1414	AK301	13	1	5	3	2026-12-22 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1386	AK502	22	5	1	6	2026-12-21 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1381	AK501	21	1	5	6	2026-12-21 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1390	AK302	14	5	1	3	2026-12-21 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1384	AK301	13	1	5	3	2026-12-21 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1403	AK304	16	5	1	3	2026-12-21 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1399	AK303	15	1	5	3	2026-12-21 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1408	AK506	26	5	1	6	2026-12-21 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1405	AK505	25	1	5	6	2026-12-21 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1433	AK304	16	5	1	3	2026-12-22 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1430	AK303	15	1	5	3	2026-12-22 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1438	AK506	26	5	1	6	2026-12-22 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1435	AK505	25	1	5	6	2026-12-22 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1476	AK502	22	5	1	6	2026-12-24 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1471	AK501	21	1	5	6	2026-12-24 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1480	AK302	14	5	1	3	2026-12-24 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1474	AK301	13	1	5	3	2026-12-24 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1493	AK304	16	5	1	3	2026-12-24 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1490	AK303	15	1	5	3	2026-12-24 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1498	AK506	26	5	1	6	2026-12-24 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1495	AK505	25	1	5	6	2026-12-24 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1506	AK502	22	5	1	6	2026-12-25 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1501	AK501	21	1	5	6	2026-12-25 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1510	AK302	14	5	1	3	2026-12-25 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1504	AK301	13	1	5	3	2026-12-25 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1523	AK304	16	5	1	3	2026-12-25 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1520	AK303	15	1	5	3	2026-12-25 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1528	AK506	26	5	1	6	2026-12-25 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1525	AK505	25	1	5	6	2026-12-25 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1536	AK502	22	5	1	6	2026-12-26 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1531	AK501	21	1	5	6	2026-12-26 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1540	AK302	14	5	1	3	2026-12-26 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1534	AK301	13	1	5	3	2026-12-26 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1553	AK304	16	5	1	3	2026-12-26 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1549	AK303	15	1	5	3	2026-12-26 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1558	AK506	26	5	1	6	2026-12-26 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1555	AK505	25	1	5	6	2026-12-26 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1566	AK502	22	5	1	6	2026-12-27 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1561	AK501	21	1	5	6	2026-12-27 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1570	AK302	14	5	1	3	2026-12-27 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1564	AK301	13	1	5	3	2026-12-27 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1583	AK304	16	5	1	3	2026-12-27 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1579	AK303	15	1	5	3	2026-12-27 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1588	AK506	26	5	1	6	2026-12-27 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1585	AK505	25	1	5	6	2026-12-27 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
 1318	AK506	26	5	1	6	2026-12-18 20:05:00	75	A1	1750.00	4300.00	Indi	0	\N		2026-12-18 20:05:00	2026-12-18 21:20:00	A1
 1326	AK502	22	5	1	6	2026-12-19 08:35:00	75	A1	1700.00	4200.00	Indi	0	\N		2026-12-19 08:35:00	2026-12-19 09:50:00	A16
 1321	AK501	21	1	5	6	2026-12-19 06:30:00	75	A10	1700.00	4200.00	Indi	0	\N		2026-12-19 06:30:00	2026-12-19 07:45:00	A1
@@ -5465,14 +7731,6 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1343	AK304	16	5	1	3	2026-12-19 17:05:00	75	A1	1800.00	4400.00	Indi	0	\N		2026-12-19 17:05:00	2026-12-19 18:20:00	A1
 1339	AK303	15	1	5	3	2026-12-19 15:00:00	75	A10	1800.00	4400.00	Indi	0	\N		2026-12-19 15:00:00	2026-12-19 16:15:00	A1
 1348	AK506	26	5	1	6	2026-12-19 20:05:00	75	A1	1750.00	4300.00	Indi	0	\N		2026-12-19 20:05:00	2026-12-19 21:20:00	A1
-1596	AK502	22	5	1	6	2026-12-28 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
-1591	AK501	21	1	5	6	2026-12-28 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1600	AK302	14	5	1	3	2026-12-28 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1594	AK301	13	1	5	3	2026-12-28 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1613	AK304	16	5	1	3	2026-12-28 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1609	AK303	15	1	5	3	2026-12-28 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1618	AK506	26	5	1	6	2026-12-28 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1615	AK505	25	1	5	6	2026-12-28 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
 1626	AK502	22	5	1	6	2026-12-29 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
 1621	AK501	21	1	5	6	2026-12-29 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
 1630	AK302	14	5	1	3	2026-12-29 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
@@ -5569,37 +7827,9 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1969	AK303	15	1	5	3	2027-01-09 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
 1978	AK506	26	5	1	6	2027-01-09 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
 1975	AK505	25	1	5	6	2027-01-09 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1391	AK402	18	6	1	4	2026-12-21 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1385	AK401	17	1	6	4	2026-12-21 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1404	AK404	20	6	1	4	2026-12-21 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1400	AK403	19	1	6	4	2026-12-21 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1421	AK402	18	6	1	4	2026-12-22 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1415	AK401	17	1	6	4	2026-12-22 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1434	AK404	20	6	1	4	2026-12-22 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1429	AK403	19	1	6	4	2026-12-22 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1481	AK402	18	6	1	4	2026-12-24 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1475	AK401	17	1	6	4	2026-12-24 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1494	AK404	20	6	1	4	2026-12-24 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1489	AK403	19	1	6	4	2026-12-24 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1511	AK402	18	6	1	4	2026-12-25 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1505	AK401	17	1	6	4	2026-12-25 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1524	AK404	20	6	1	4	2026-12-25 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1519	AK403	19	1	6	4	2026-12-25 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1541	AK402	18	6	1	4	2026-12-26 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1535	AK401	17	1	6	4	2026-12-26 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1554	AK404	20	6	1	4	2026-12-26 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1550	AK403	19	1	6	4	2026-12-26 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1584	AK404	20	6	1	4	2026-12-27 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1580	AK403	19	1	6	4	2026-12-27 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1601	AK402	18	6	1	4	2026-12-28 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
 3215	AK604	65	24	1	20	2026-12-13 21:50:00	95	B13	1600.00	3900.00	Indi	0	\N		2026-12-13 21:50:00	2026-12-13 23:25:00	A1
 1331	AK402	18	6	1	4	2026-12-19 10:40:00	100	A1	1600.00	1600.00	Indi	0	\N		2026-12-19 10:40:00	2026-12-19 12:20:00	A1
 1325	AK401	17	1	6	4	2026-12-19 08:15:00	95	A2	1600.00	1600.00	Indi	0	\N		2026-12-19 08:15:00	2026-12-19 09:50:00	A1
-1571	AK402	18	6	1	4	2026-12-27 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1565	AK401	17	1	6	4	2026-12-27 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1595	AK401	17	1	6	4	2026-12-28 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1614	AK404	20	6	1	4	2026-12-28 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1610	AK403	19	1	6	4	2026-12-28 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
 1631	AK402	18	6	1	4	2026-12-29 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
 1625	AK401	17	1	6	4	2026-12-29 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
 1644	AK404	20	6	1	4	2026-12-29 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
@@ -5648,22 +7878,8 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1955	AK401	17	1	6	4	2027-01-09 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
 1974	AK404	20	6	1	4	2027-01-09 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
 1970	AK403	19	1	6	4	2027-01-09 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1395	AK702	28	7	1	7	2026-12-21 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1388	AK701	27	1	7	7	2026-12-21 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1426	AK702	28	7	1	7	2026-12-22 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1418	AK701	27	1	7	7	2026-12-22 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1485	AK702	28	7	1	7	2026-12-24 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1478	AK701	27	1	7	7	2026-12-24 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1515	AK702	28	7	1	7	2026-12-25 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1508	AK701	27	1	7	7	2026-12-25 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1568	AK701	27	1	7	7	2026-12-27 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1606	AK702	28	7	1	7	2026-12-28 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1598	AK701	27	1	7	7	2026-12-28 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1336	AK702	28	7	1	7	2026-12-19 13:00:00	175	C1	3900.00	9500.00	Indi	0	\N		2026-12-19 13:00:00	2026-12-19 15:55:00	C1
 1328	AK701	27	1	7	7	2026-12-19 09:00:00	180	C1	3900.00	9500.00	Indi	0	\N		2026-12-19 09:00:00	2026-12-19 12:00:00	C1
-1545	AK702	28	7	1	7	2026-12-26 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1538	AK701	27	1	7	7	2026-12-26 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1575	AK702	28	7	1	7	2026-12-27 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1635	AK702	28	7	1	7	2026-12-29 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1628	AK701	27	1	7	7	2026-12-29 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1666	AK702	28	7	1	7	2026-12-30 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
@@ -5688,19 +7904,6 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1928	AK701	27	1	7	7	2027-01-08 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1965	AK702	28	7	1	7	2027-01-09 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1958	AK701	27	1	7	7	2027-01-09 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1410	AK704	30	8	1	7	2026-12-21 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1401	AK703	29	1	8	7	2026-12-21 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1432	AK703	29	1	8	7	2026-12-22 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1500	AK704	30	8	1	7	2026-12-24 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1492	AK703	29	1	8	7	2026-12-24 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1530	AK704	30	8	1	7	2026-12-25 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1522	AK703	29	1	8	7	2026-12-25 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1560	AK704	30	8	1	7	2026-12-26 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1552	AK703	29	1	8	7	2026-12-26 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1590	AK704	30	8	1	7	2026-12-27 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1581	AK703	29	1	8	7	2026-12-27 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1620	AK704	30	8	1	7	2026-12-28 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1612	AK703	29	1	8	7	2026-12-28 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1650	AK704	30	8	1	7	2026-12-29 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1642	AK703	29	1	8	7	2026-12-29 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1680	AK704	30	8	1	7	2026-12-30 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
@@ -5721,26 +7924,28 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1881	AK703	29	1	8	7	2027-01-06 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1920	AK704	30	8	1	7	2027-01-07 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1972	AK703	29	1	8	7	2027-01-09 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-3347	AK602	69	23	1	21	2026-12-21 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3346	AK601	68	1	23	21	2026-12-21 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+1387	AK102	2	3	1	1	2026-12-21 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
+1382	AK101	1	1	3	1	2026-12-21 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1320	AK704	30	8	1	7	2026-12-18 21:35:00	205	C1	4200.00	10500.00	Indi	0	\N		2026-12-18 21:35:00	2026-12-19 01:00:00	C1
 1342	AK703	29	1	8	7	2026-12-19 17:00:00	215	C1	4200.00	10500.00	Indi	0	\N		2026-12-19 17:00:00	2026-12-19 20:35:00	C1
 1911	AK703	29	1	8	7	2027-01-07 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1950	AK704	30	8	1	7	2027-01-08 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1942	AK703	29	1	8	7	2027-01-08 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
 1980	AK704	30	8	1	7	2027-01-09 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	\N
-3363	AK602	69	23	1	21	2026-12-22 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3362	AK601	68	1	23	21	2026-12-22 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3395	AK602	69	23	1	21	2026-12-24 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3394	AK601	68	1	23	21	2026-12-24 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3411	AK602	69	23	1	21	2026-12-25 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3410	AK601	68	1	23	21	2026-12-25 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3427	AK602	69	23	1	21	2026-12-26 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3426	AK601	68	1	23	21	2026-12-26 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3443	AK602	69	23	1	21	2026-12-27 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3442	AK601	68	1	23	21	2026-12-27 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3459	AK602	69	23	1	21	2026-12-28 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3458	AK601	68	1	23	21	2026-12-28 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3356	AK406	78	3	2	25	2026-12-21 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+3355	AK405	77	2	3	25	2026-12-21 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1394	AK104	4	3	1	1	2026-12-21 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1392	AK103	3	1	3	1	2026-12-21 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1406	AK106	6	3	1	1	2026-12-21 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1402	AK105	5	1	3	1	2026-12-21 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3371	AK405	77	2	3	25	2026-12-22 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1424	AK104	4	3	1	1	2026-12-22 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1422	AK103	3	1	3	1	2026-12-22 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1436	AK106	6	3	1	1	2026-12-22 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1431	AK105	5	1	3	1	2026-12-22 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1447	AK102	2	3	1	1	2026-12-23 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
+3388	AK406	78	3	2	25	2026-12-23 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+3387	AK405	77	2	3	25	2026-12-23 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
 3475	AK602	69	23	1	21	2026-12-29 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
 3474	AK601	68	1	23	21	2026-12-29 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
 3491	AK602	69	23	1	21	2026-12-30 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
@@ -5765,26 +7970,33 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3634	AK601	68	1	23	21	2027-01-08 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
 3651	AK602	69	23	1	21	2027-01-09 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
 3650	AK601	68	1	23	21	2027-01-09 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3343	AK604	65	24	1	20	2026-12-21 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3342	AK603	64	1	24	20	2026-12-21 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3359	AK604	65	24	1	20	2026-12-22 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3358	AK603	64	1	24	20	2026-12-22 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3391	AK604	65	24	1	20	2026-12-24 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3390	AK603	64	1	24	20	2026-12-24 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3407	AK604	65	24	1	20	2026-12-25 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3406	AK603	64	1	24	20	2026-12-25 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3423	AK604	65	24	1	20	2026-12-26 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3422	AK603	64	1	24	20	2026-12-26 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3439	AK604	65	24	1	20	2026-12-27 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3438	AK603	64	1	24	20	2026-12-27 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3455	AK604	65	24	1	20	2026-12-28 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3454	AK603	64	1	24	20	2026-12-28 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+1454	AK104	4	3	1	1	2026-12-23 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1452	AK103	3	1	3	1	2026-12-23 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1466	AK106	6	3	1	1	2026-12-23 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1461	AK105	5	1	3	1	2026-12-23 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3404	AK406	78	3	2	25	2026-12-24 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+3403	AK405	77	2	3	25	2026-12-24 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1507	AK102	2	3	1	1	2026-12-25 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
+3420	AK406	78	3	2	25	2026-12-25 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+3419	AK405	77	2	3	25	2026-12-25 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1514	AK104	4	3	1	1	2026-12-25 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1512	AK103	3	1	3	1	2026-12-25 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1526	AK106	6	3	1	1	2026-12-25 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1521	AK105	5	1	3	1	2026-12-25 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1537	AK102	2	3	1	1	2026-12-26 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
+3436	AK406	78	3	2	25	2026-12-26 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+3435	AK405	77	2	3	25	2026-12-26 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1544	AK104	4	3	1	1	2026-12-26 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1542	AK103	3	1	3	1	2026-12-26 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
 3487	AK604	65	24	1	20	2026-12-30 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3486	AK603	64	1	24	20	2026-12-30 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3503	AK604	65	24	1	20	2026-12-31 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3315	AK602	69	23	1	21	2026-12-19 10:10:00	95	A1	1650.00	4000.00	Indi	0	\N		2026-12-19 10:10:00	2026-12-19 11:45:00	D15
 3314	AK601	68	1	23	21	2026-12-19 07:45:00	95	A16	1650.00	4000.00	Indi	0	\N		2026-12-19 07:45:00	2026-12-19 09:20:00	A1
 3295	AK604	65	24	1	20	2026-12-18 21:50:00	95	A1	1600.00	3900.00	Indi	0	\N		2026-12-18 21:50:00	2026-12-18 23:25:00	A1
+1556	AK106	6	3	1	1	2026-12-26 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1551	AK105	5	1	3	1	2026-12-26 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1567	AK102	2	3	1	1	2026-12-27 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
 3471	AK604	65	24	1	20	2026-12-29 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3470	AK603	64	1	24	20	2026-12-29 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3502	AK603	64	1	24	20	2026-12-31 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
@@ -5806,20 +8018,22 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3630	AK603	64	1	24	20	2027-01-08 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3647	AK604	65	24	1	20	2027-01-09 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3646	AK603	64	1	24	20	2027-01-09 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3353	AK802	75	25	1	24	2026-12-21 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3352	AK801	74	1	25	24	2026-12-21 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3369	AK802	75	25	1	24	2026-12-22 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3368	AK801	74	1	25	24	2026-12-22 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3401	AK802	75	25	1	24	2026-12-24 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3400	AK801	74	1	25	24	2026-12-24 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3417	AK802	75	25	1	24	2026-12-25 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3416	AK801	74	1	25	24	2026-12-25 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3433	AK802	75	25	1	24	2026-12-26 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3432	AK801	74	1	25	24	2026-12-26 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3449	AK802	75	25	1	24	2026-12-27 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3448	AK801	74	1	25	24	2026-12-27 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3465	AK802	75	25	1	24	2026-12-28 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3464	AK801	74	1	25	24	2026-12-28 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3452	AK406	78	3	2	25	2026-12-27 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+3451	AK405	77	2	3	25	2026-12-27 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1574	AK104	4	3	1	1	2026-12-27 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1592	AK101	1	1	3	1	2026-12-28 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
+1604	AK104	4	3	1	1	2026-12-28 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1602	AK103	3	1	3	1	2026-12-28 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1616	AK106	6	3	1	1	2026-12-28 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1611	AK105	5	1	3	1	2026-12-28 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1389	AK202	8	4	1	2	2026-12-21 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1383	AK201	7	1	4	2	2026-12-21 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1397	AK504	24	4	1	6	2026-12-21 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1393	AK503	23	1	4	6	2026-12-21 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1398	AK204	10	4	1	2	2026-12-21 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1396	AK203	9	1	4	2	2026-12-21 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1409	AK206	12	4	1	2	2026-12-21 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1407	AK205	11	1	4	2	2026-12-21 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 3481	AK802	75	25	1	24	2026-12-29 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
 3480	AK801	74	1	25	24	2026-12-29 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
 3497	AK802	75	25	1	24	2026-12-30 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
@@ -5844,22 +8058,32 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3640	AK801	74	1	25	24	2027-01-08 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
 3657	AK802	75	25	1	24	2027-01-09 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
 3656	AK801	74	1	25	24	2027-01-09 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3402	AK804	76	26	1	24	2026-12-24 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1419	AK202	8	4	1	2	2026-12-22 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1413	AK201	7	1	4	2	2026-12-22 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1427	AK504	24	4	1	6	2026-12-22 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1423	AK503	23	1	4	6	2026-12-22 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1428	AK204	10	4	1	2	2026-12-22 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
 3321	AK802	75	25	1	24	2026-12-19 10:50:00	75	A1	1500.00	3700.00	Indi	0	\N		2026-12-19 10:50:00	2026-12-19 12:05:00	B3
 3320	AK801	74	1	25	24	2026-12-19 08:45:00	75	A1	1500.00	3700.00	Indi	0	\N		2026-12-19 08:45:00	2026-12-19 10:00:00	A1
-3354	AK804	76	26	1	24	2026-12-21 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3351	AK803	73	1	26	24	2026-12-21 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3370	AK804	76	26	1	24	2026-12-22 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3367	AK803	73	1	26	24	2026-12-22 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3399	AK803	73	1	26	24	2026-12-24 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3418	AK804	76	26	1	24	2026-12-25 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3415	AK803	73	1	26	24	2026-12-25 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3434	AK804	76	26	1	24	2026-12-26 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3431	AK803	73	1	26	24	2026-12-26 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3450	AK804	76	26	1	24	2026-12-27 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3447	AK803	73	1	26	24	2026-12-27 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3466	AK804	76	26	1	24	2026-12-28 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-3463	AK803	73	1	26	24	2026-12-28 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+1425	AK203	9	1	4	2	2026-12-22 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1439	AK206	12	4	1	2	2026-12-22 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1437	AK205	11	1	4	2	2026-12-22 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1449	AK202	8	4	1	2	2026-12-23 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1443	AK201	7	1	4	2	2026-12-23 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1457	AK504	24	4	1	6	2026-12-23 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1453	AK503	23	1	4	6	2026-12-23 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1458	AK204	10	4	1	2	2026-12-23 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1455	AK203	9	1	4	2	2026-12-23 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1469	AK206	12	4	1	2	2026-12-23 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1467	AK205	11	1	4	2	2026-12-23 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1509	AK202	8	4	1	2	2026-12-25 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1517	AK504	24	4	1	6	2026-12-25 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1513	AK503	23	1	4	6	2026-12-25 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1518	AK204	10	4	1	2	2026-12-25 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1516	AK203	9	1	4	2	2026-12-25 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1529	AK206	12	4	1	2	2026-12-25 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1527	AK205	11	1	4	2	2026-12-25 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1539	AK202	8	4	1	2	2026-12-26 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
 3482	AK804	76	26	1	24	2026-12-29 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
 3479	AK803	73	1	26	24	2026-12-29 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
 3498	AK804	76	26	1	24	2026-12-30 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
@@ -5884,20 +8108,20 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3639	AK803	73	1	26	24	2027-01-08 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
 3658	AK804	76	26	1	24	2027-01-09 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
 3655	AK803	73	1	26	24	2027-01-09 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3350	AK706	72	27	1	22	2026-12-21 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3349	AK705	71	1	27	22	2026-12-21 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3366	AK706	72	27	1	22	2026-12-22 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3365	AK705	71	1	27	22	2026-12-22 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3398	AK706	72	27	1	22	2026-12-24 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3397	AK705	71	1	27	22	2026-12-24 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3414	AK706	72	27	1	22	2026-12-25 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3413	AK705	71	1	27	22	2026-12-25 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3430	AK706	72	27	1	22	2026-12-26 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3429	AK705	71	1	27	22	2026-12-26 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3446	AK706	72	27	1	22	2026-12-27 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3445	AK705	71	1	27	22	2026-12-27 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3462	AK706	72	27	1	22	2026-12-28 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3461	AK705	71	1	27	22	2026-12-28 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+1533	AK201	7	1	4	2	2026-12-26 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1547	AK504	24	4	1	6	2026-12-26 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1543	AK503	23	1	4	6	2026-12-26 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1548	AK204	10	4	1	2	2026-12-26 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1546	AK203	9	1	4	2	2026-12-26 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1559	AK206	12	4	1	2	2026-12-26 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1557	AK205	11	1	4	2	2026-12-26 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1569	AK202	8	4	1	2	2026-12-27 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1563	AK201	7	1	4	2	2026-12-27 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1577	AK504	24	4	1	6	2026-12-27 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1573	AK503	23	1	4	6	2026-12-27 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1578	AK204	10	4	1	2	2026-12-27 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1576	AK203	9	1	4	2	2026-12-27 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1589	AK206	12	4	1	2	2026-12-27 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 3478	AK706	72	27	1	22	2026-12-29 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
 3477	AK705	71	1	27	22	2026-12-29 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
 3494	AK706	72	27	1	22	2026-12-30 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
@@ -5941,10 +8165,12 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3633	AK707	67	1	28	21	2027-01-08 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3652	AK708	70	28	1	21	2027-01-09 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3649	AK707	67	1	28	21	2027-01-09 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-3344	AK710	66	29	1	20	2026-12-21 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3341	AK709	63	1	29	20	2026-12-21 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3360	AK710	66	29	1	20	2026-12-22 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3357	AK709	63	1	29	20	2026-12-22 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+1587	AK205	11	1	4	2	2026-12-27 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1599	AK202	8	4	1	2	2026-12-28 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1593	AK201	7	1	4	2	2026-12-28 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1607	AK504	24	4	1	6	2026-12-28 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1603	AK503	23	1	4	6	2026-12-28 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1608	AK204	10	4	1	2	2026-12-28 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
 3316	AK708	70	28	1	21	2026-12-19 18:30:00	180	C1	3900.00	9500.00	Indi	0	\N		2026-12-19 18:30:00	2026-12-19 21:30:00	C1
 3313	AK707	67	1	28	21	2026-12-19 14:00:00	185	D15	3900.00	9500.00	Indi	0	\N		2026-12-19 14:00:00	2026-12-19 17:05:00	C1
 3312	AK710	66	29	1	20	2026-12-19 14:00:00	210	C1	4200.00	9900.00	Indi	0	\N		2026-12-19 14:00:00	2026-12-19 17:30:00	C1
@@ -5972,16 +8198,24 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1138	AK506	26	5	1	6	2026-12-12 20:05:00	75	A1	1750.00	4300.00	Indi	0	\N		2026-12-12 20:05:00	2026-12-12 21:20:00	A1
 1135	AK505	25	1	5	6	2026-12-12 18:00:00	75	A4	1750.00	4300.00	Indi	0	\N		2026-12-12 18:00:00	2026-12-12 19:15:00	A1
 1146	AK502	22	5	1	6	2026-12-13 08:35:00	75	A1	1700.00	4200.00	Indi	0	\N		2026-12-13 08:35:00	2026-12-13 09:50:00	A16
-3392	AK710	66	29	1	20	2026-12-24 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3389	AK709	63	1	29	20	2026-12-24 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3408	AK710	66	29	1	20	2026-12-25 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3405	AK709	63	1	29	20	2026-12-25 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3424	AK710	66	29	1	20	2026-12-26 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3421	AK709	63	1	29	20	2026-12-26 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3440	AK710	66	29	1	20	2026-12-27 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3437	AK709	63	1	29	20	2026-12-27 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3456	AK710	66	29	1	20	2026-12-28 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
-3453	AK709	63	1	29	20	2026-12-28 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+1605	AK203	9	1	4	2	2026-12-28 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1619	AK206	12	4	1	2	2026-12-28 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1617	AK205	11	1	4	2	2026-12-28 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1386	AK502	22	5	1	6	2026-12-21 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1381	AK501	21	1	5	6	2026-12-21 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1390	AK302	14	5	1	3	2026-12-21 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1384	AK301	13	1	5	3	2026-12-21 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1403	AK304	16	5	1	3	2026-12-21 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1399	AK303	15	1	5	3	2026-12-21 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1408	AK506	26	5	1	6	2026-12-21 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1405	AK505	25	1	5	6	2026-12-21 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1416	AK502	22	5	1	6	2026-12-22 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1411	AK501	21	1	5	6	2026-12-22 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1420	AK302	14	5	1	3	2026-12-22 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1414	AK301	13	1	5	3	2026-12-22 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1433	AK304	16	5	1	3	2026-12-22 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1430	AK303	15	1	5	3	2026-12-22 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1438	AK506	26	5	1	6	2026-12-22 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
 3472	AK710	66	29	1	20	2026-12-29 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
 3469	AK709	63	1	29	20	2026-12-29 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
 3488	AK710	66	29	1	20	2026-12-30 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
@@ -6046,42 +8280,16 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1363	AK503	23	1	4	6	2026-12-20 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
 1368	AK204	10	4	1	2	2026-12-20 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
 1366	AK203	9	1	4	2	2026-12-20 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1379	AK206	12	4	1	2	2026-12-20 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 1377	AK205	11	1	4	2	2026-12-20 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
 1356	AK502	22	5	1	6	2026-12-20 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
 1351	AK501	21	1	5	6	2026-12-20 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
-1360	AK302	14	5	1	3	2026-12-20 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1354	AK301	13	1	5	3	2026-12-20 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1373	AK304	16	5	1	3	2026-12-20 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1369	AK303	15	1	5	3	2026-12-20 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
-1378	AK506	26	5	1	6	2026-12-20 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1375	AK505	25	1	5	6	2026-12-20 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
-1361	AK402	18	6	1	4	2026-12-20 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
-1355	AK401	17	1	6	4	2026-12-20 08:15:00	95	A2	1600.00	1600.00	Boarding	0	\N		\N	\N	A1
-1374	AK404	20	6	1	4	2026-12-20 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
-1365	AK702	28	7	1	7	2026-12-20 13:00:00	175	C1	3900.00	9500.00	Planlandi	20	\N	Operasyon Kontrol	\N	\N	C1
-1358	AK701	27	1	7	7	2026-12-20 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1380	AK704	30	8	1	7	2026-12-20 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1371	AK703	29	1	8	7	2026-12-20 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-3331	AK602	69	23	1	21	2026-12-20 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3330	AK601	68	1	23	21	2026-12-20 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-1370	AK403	19	1	6	4	2026-12-20 15:00:00	95	A4	1650.00	1650.00	Boarding	0	\N		\N	\N	A1
-1440	AK704	30	8	1	7	2026-12-22 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1447	AK102	2	3	1	1	2026-12-23 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3388	AK406	78	3	2	25	2026-12-23 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-3387	AK405	77	2	3	25	2026-12-23 09:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
-1454	AK104	4	3	1	1	2026-12-23 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1452	AK103	3	1	3	1	2026-12-23 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
-1466	AK106	6	3	1	1	2026-12-23 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1461	AK105	5	1	3	1	2026-12-23 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
-1449	AK202	8	4	1	2	2026-12-23 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1443	AK201	7	1	4	2	2026-12-23 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1457	AK504	24	4	1	6	2026-12-23 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1453	AK503	23	1	4	6	2026-12-23 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
-1458	AK204	10	4	1	2	2026-12-23 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1455	AK203	9	1	4	2	2026-12-23 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
-1469	AK206	12	4	1	2	2026-12-23 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
-1467	AK205	11	1	4	2	2026-12-23 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1379	AK206	12	4	1	2	2026-12-20 21:20:00	65	A1	1400.00	3400.00	Boarding	0	\N		\N	\N	A1
+1477	AK102	2	3	1	1	2026-12-24 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
+1482	AK103	3	1	3	1	2026-12-24 11:00:00	70	A10	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1479	AK202	8	4	1	2	2026-12-24 09:20:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1473	AK201	7	1	4	2	2026-12-24 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1483	AK503	23	1	4	6	2026-12-24 12:00:00	65	A16	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1435	AK505	25	1	5	6	2026-12-22 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
 1446	AK502	22	5	1	6	2026-12-23 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
 1441	AK501	21	1	5	6	2026-12-23 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
 1450	AK302	14	5	1	3	2026-12-23 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
@@ -6090,27 +8298,115 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1459	AK303	15	1	5	3	2026-12-23 15:00:00	75	A10	1800.00	4400.00	Planlandi	25	\N	Hava trafiği yoğunluğu	\N	\N	A1
 1468	AK506	26	5	1	6	2026-12-23 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
 1465	AK505	25	1	5	6	2026-12-23 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1476	AK502	22	5	1	6	2026-12-24 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1471	AK501	21	1	5	6	2026-12-24 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1474	AK301	13	1	5	3	2026-12-24 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1498	AK506	26	5	1	6	2026-12-24 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1506	AK502	22	5	1	6	2026-12-25 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1501	AK501	21	1	5	6	2026-12-25 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1510	AK302	14	5	1	3	2026-12-25 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1504	AK301	13	1	5	3	2026-12-25 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1523	AK304	16	5	1	3	2026-12-25 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1354	AK301	13	1	5	3	2026-12-20 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1380	AK704	30	8	1	7	2026-12-20 21:35:00	205	C1	4200.00	10500.00	Boarding	5	\N	Zincirleme rötar	\N	\N	C1
+1373	AK304	16	5	1	3	2026-12-20 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1369	AK303	15	1	5	3	2026-12-20 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1375	AK505	25	1	5	6	2026-12-20 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1378	AK506	26	5	1	6	2026-12-20 20:05:00	75	A1	1750.00	4300.00	Planlandi	120	\N	hava muhalefeti	\N	\N	A1
+1361	AK402	18	6	1	4	2026-12-20 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1355	AK401	17	1	6	4	2026-12-20 08:15:00	95	A2	1600.00	1600.00	Boarding	0	\N		\N	\N	A1
+1374	AK404	20	6	1	4	2026-12-20 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1370	AK403	19	1	6	4	2026-12-20 15:00:00	95	A4	1650.00	1650.00	Boarding	0	\N		\N	\N	A1
+1365	AK702	28	7	1	7	2026-12-20 13:00:00	175	C1	3900.00	9500.00	Planlandi	20	\N	Operasyon Kontrol	\N	\N	C1
+1358	AK701	27	1	7	7	2026-12-20 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1371	AK703	29	1	8	7	2026-12-20 17:00:00	215	C1	4200.00	10500.00	Planlandi	30	\N	Operasyon Kontrol	\N	\N	C1
+3331	AK602	69	23	1	21	2026-12-20 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3330	AK601	68	1	23	21	2026-12-20 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+1360	AK302	14	5	1	3	2026-12-20 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1484	AK104	4	3	1	1	2026-12-24 12:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A1
+1491	AK105	5	1	3	1	2026-12-24 17:00:00	70	A16	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1487	AK504	24	4	1	6	2026-12-24 13:50:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1488	AK204	10	4	1	2	2026-12-24 14:50:00	65	A1	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1486	AK203	9	1	4	2	2026-12-24 13:00:00	65	A10	1250.00	3100.00	Planlandi	0	\N		\N	\N	A1
+1480	AK302	14	5	1	3	2026-12-24 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1490	AK303	15	1	5	3	2026-12-24 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1495	AK505	25	1	5	6	2026-12-24 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1520	AK303	15	1	5	3	2026-12-25 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1528	AK506	26	5	1	6	2026-12-25 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1525	AK505	25	1	5	6	2026-12-25 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1536	AK502	22	5	1	6	2026-12-26 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1531	AK501	21	1	5	6	2026-12-26 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1540	AK302	14	5	1	3	2026-12-26 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1534	AK301	13	1	5	3	2026-12-26 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1553	AK304	16	5	1	3	2026-12-26 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1549	AK303	15	1	5	3	2026-12-26 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1558	AK506	26	5	1	6	2026-12-26 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1555	AK505	25	1	5	6	2026-12-26 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1566	AK502	22	5	1	6	2026-12-27 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1561	AK501	21	1	5	6	2026-12-27 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1570	AK302	14	5	1	3	2026-12-27 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1564	AK301	13	1	5	3	2026-12-27 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1583	AK304	16	5	1	3	2026-12-27 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1579	AK303	15	1	5	3	2026-12-27 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1588	AK506	26	5	1	6	2026-12-27 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1585	AK505	25	1	5	6	2026-12-27 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1596	AK502	22	5	1	6	2026-12-28 08:35:00	75	A1	1700.00	4200.00	Planlandi	0	\N		\N	\N	A16
+1591	AK501	21	1	5	6	2026-12-28 06:30:00	75	A10	1700.00	4200.00	Planlandi	0	\N		\N	\N	A1
+1600	AK302	14	5	1	3	2026-12-28 10:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1594	AK301	13	1	5	3	2026-12-28 08:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1613	AK304	16	5	1	3	2026-12-28 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1609	AK303	15	1	5	3	2026-12-28 15:00:00	75	A10	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
+1618	AK506	26	5	1	6	2026-12-28 20:05:00	75	A1	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1615	AK505	25	1	5	6	2026-12-28 18:00:00	75	A4	1750.00	4300.00	Planlandi	0	\N		\N	\N	A1
+1391	AK402	18	6	1	4	2026-12-21 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1385	AK401	17	1	6	4	2026-12-21 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1404	AK404	20	6	1	4	2026-12-21 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1400	AK403	19	1	6	4	2026-12-21 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1421	AK402	18	6	1	4	2026-12-22 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1415	AK401	17	1	6	4	2026-12-22 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1434	AK404	20	6	1	4	2026-12-22 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1429	AK403	19	1	6	4	2026-12-22 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
 1451	AK402	18	6	1	4	2026-12-23 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
 1445	AK401	17	1	6	4	2026-12-23 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
 1464	AK404	20	6	1	4	2026-12-23 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
 1460	AK403	19	1	6	4	2026-12-23 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1481	AK402	18	6	1	4	2026-12-24 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1475	AK401	17	1	6	4	2026-12-24 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1494	AK404	20	6	1	4	2026-12-24 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1489	AK403	19	1	6	4	2026-12-24 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1511	AK402	18	6	1	4	2026-12-25 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1505	AK401	17	1	6	4	2026-12-25 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1524	AK404	20	6	1	4	2026-12-25 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1519	AK403	19	1	6	4	2026-12-25 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1541	AK402	18	6	1	4	2026-12-26 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1535	AK401	17	1	6	4	2026-12-26 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1554	AK404	20	6	1	4	2026-12-26 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1550	AK403	19	1	6	4	2026-12-26 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1571	AK402	18	6	1	4	2026-12-27 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1565	AK401	17	1	6	4	2026-12-27 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1584	AK404	20	6	1	4	2026-12-27 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1580	AK403	19	1	6	4	2026-12-27 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1601	AK402	18	6	1	4	2026-12-28 10:40:00	100	A1	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1595	AK401	17	1	6	4	2026-12-28 08:15:00	95	A2	1600.00	1600.00	Planlandi	0	\N		\N	\N	A1
+1614	AK404	20	6	1	4	2026-12-28 17:25:00	100	A1	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1610	AK403	19	1	6	4	2026-12-28 15:00:00	95	A4	1650.00	1650.00	Planlandi	0	\N		\N	\N	A1
+1395	AK702	28	7	1	7	2026-12-21 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1388	AK701	27	1	7	7	2026-12-21 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1426	AK702	28	7	1	7	2026-12-22 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1418	AK701	27	1	7	7	2026-12-22 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1456	AK702	28	7	1	7	2026-12-23 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 1448	AK701	27	1	7	7	2026-12-23 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-1470	AK704	30	8	1	7	2026-12-23 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-1462	AK703	29	1	8	7	2026-12-23 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
-3379	AK602	69	23	1	21	2026-12-23 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
-3378	AK601	68	1	23	21	2026-12-23 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
-3375	AK604	65	24	1	20	2026-12-23 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3374	AK603	64	1	24	20	2026-12-23 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
-3385	AK802	75	25	1	24	2026-12-23 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
-3384	AK801	74	1	25	24	2026-12-23 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
-3386	AK804	76	26	1	24	2026-12-23 16:20:00	75	A6	1550.00	3800.00	Planlandi	25	\N	Zincirleme rötar	\N	\N	A1
-3383	AK803	73	1	26	24	2026-12-23 14:15:00	75	B3	1550.00	3800.00	Planlandi	40	\N	Geç gelen aktarmalı yolcular	\N	\N	A6
-3382	AK706	72	27	1	22	2026-12-23 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
-3381	AK705	71	1	27	22	2026-12-23 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+1485	AK702	28	7	1	7	2026-12-24 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1478	AK701	27	1	7	7	2026-12-24 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1515	AK702	28	7	1	7	2026-12-25 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1508	AK701	27	1	7	7	2026-12-25 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1545	AK702	28	7	1	7	2026-12-26 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1538	AK701	27	1	7	7	2026-12-26 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1575	AK702	28	7	1	7	2026-12-27 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1568	AK701	27	1	7	7	2026-12-27 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1606	AK702	28	7	1	7	2026-12-28 13:00:00	175	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3325	AK709	63	1	29	20	2026-12-20 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
 3332	AK708	70	28	1	21	2026-12-20 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-3327	AK604	65	24	1	20	2026-12-20 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 1177	AK102	2	3	1	1	2026-12-14 08:50:00	70	A1	1450.00	3600.00	Indi	0	\N		2026-12-14 08:50:00	2026-12-14 10:00:00	A10
 1172	AK101	1	1	3	1	2026-12-14 07:00:00	70	A4	1450.00	3600.00	Indi	0	\N		2026-12-14 07:00:00	2026-12-14 08:10:00	A1
 3244	AK406	78	3	2	25	2026-12-14 11:00:00	75	A1	1250.00	1250.00	Indi	0	\N		2026-12-14 11:00:00	2026-12-14 12:15:00	A1
@@ -6133,16 +8429,22 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3275	AK405	77	2	3	25	2026-12-16 09:00:00	75	A1	1250.00	1250.00	Indi	0	\N		2026-12-16 09:00:00	2026-12-16 10:15:00	A1
 1244	AK104	4	3	1	1	2026-12-16 12:50:00	70	A1	1450.00	3600.00	Indi	0	\N		2026-12-16 12:50:00	2026-12-16 14:00:00	A1
 1242	AK103	3	1	3	1	2026-12-16 11:00:00	70	A10	1450.00	3600.00	Indi	0	\N		2026-12-16 11:00:00	2026-12-16 12:10:00	A1
-3326	AK603	64	1	24	20	2026-12-20 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3327	AK604	65	24	1	20	2026-12-20 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A2
+3326	AK603	64	1	24	20	2026-12-20 19:30:00	95	C2	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
 3329	AK707	67	1	28	21	2026-12-20 14:00:00	185	D15	3900.00	9500.00	Indi	0	\N		2026-12-20 15:53:38.97376	2026-12-20 15:53:43.403373	C1
 3337	AK802	75	25	1	24	2026-12-20 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
 3336	AK801	74	1	25	24	2026-12-20 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
 1256	AK106	6	3	1	1	2026-12-16 19:00:00	70	A1	1550.00	3800.00	Indi	0	\N		2026-12-16 19:00:00	2026-12-16 20:10:00	A1
 3338	AK804	76	26	1	24	2026-12-20 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
 3335	AK803	73	1	26	24	2026-12-20 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
-3334	AK706	72	27	1	22	2026-12-20 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3334	AK706	72	27	1	22	2026-12-20 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
 3333	AK705	71	1	27	22	2026-12-20 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
-3328	AK710	66	29	1	20	2026-12-20 14:00:00	210	C1	4200.00	9900.00	Kalkti	0	\N		2026-12-20 15:54:17.260141	\N	C1
+3328	AK710	66	29	1	20	2026-12-20 14:00:00	210	C1	4200.00	9900.00	Kalkti	0	\N		2026-12-20 15:54:17.260141	\N	C2
+1496	AK106	6	3	1	1	2026-12-24 19:00:00	70	A1	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+1499	AK206	12	4	1	2	2026-12-24 21:20:00	65	A1	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1497	AK205	11	1	4	2	2026-12-24 19:30:00	65	A16	1400.00	3400.00	Planlandi	0	\N		\N	\N	A1
+1503	AK201	7	1	4	2	2026-12-25 07:30:00	65	A1	1300.00	3200.00	Planlandi	0	\N		\N	\N	A1
+1493	AK304	16	5	1	3	2026-12-24 17:05:00	75	A1	1800.00	4400.00	Planlandi	0	\N		\N	\N	A1
 1292	AK101	1	1	3	1	2026-12-18 07:00:00	70	A4	1450.00	3600.00	Indi	0	\N		2026-12-18 07:00:00	2026-12-18 08:10:00	A1
 3308	AK406	78	3	2	25	2026-12-18 11:00:00	75	A1	1250.00	1250.00	Indi	0	\N		2026-12-18 11:00:00	2026-12-18 12:15:00	A1
 3307	AK405	77	2	3	25	2026-12-18 09:00:00	75	A1	1250.00	1250.00	Indi	0	\N		2026-12-18 09:00:00	2026-12-18 10:15:00	A1
@@ -6150,8 +8452,119 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1302	AK103	3	1	3	1	2026-12-18 11:00:00	70	A10	1450.00	3600.00	Indi	0	\N		2026-12-18 11:00:00	2026-12-18 12:10:00	A1
 1316	AK106	6	3	1	1	2026-12-18 19:00:00	70	A1	1550.00	3800.00	Indi	0	\N		2026-12-18 19:00:00	2026-12-18 20:10:00	A1
 1312	AK105	5	1	3	1	2026-12-18 17:00:00	70	A16	1550.00	3800.00	Indi	0	\N		2026-12-18 17:00:00	2026-12-18 18:10:00	A1
+1598	AK701	27	1	7	7	2026-12-28 09:00:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+1410	AK704	30	8	1	7	2026-12-21 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1401	AK703	29	1	8	7	2026-12-21 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1440	AK704	30	8	1	7	2026-12-22 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1432	AK703	29	1	8	7	2026-12-22 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1470	AK704	30	8	1	7	2026-12-23 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1462	AK703	29	1	8	7	2026-12-23 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1500	AK704	30	8	1	7	2026-12-24 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1492	AK703	29	1	8	7	2026-12-24 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1530	AK704	30	8	1	7	2026-12-25 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1522	AK703	29	1	8	7	2026-12-25 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1560	AK704	30	8	1	7	2026-12-26 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1552	AK703	29	1	8	7	2026-12-26 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1590	AK704	30	8	1	7	2026-12-27 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1581	AK703	29	1	8	7	2026-12-27 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1620	AK704	30	8	1	7	2026-12-28 21:35:00	205	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+1612	AK703	29	1	8	7	2026-12-28 17:00:00	215	C1	4200.00	10500.00	Planlandi	0	\N		\N	\N	C1
+3347	AK602	69	23	1	21	2026-12-21 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3346	AK601	68	1	23	21	2026-12-21 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3363	AK602	69	23	1	21	2026-12-22 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3362	AK601	68	1	23	21	2026-12-22 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3379	AK602	69	23	1	21	2026-12-23 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3378	AK601	68	1	23	21	2026-12-23 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3395	AK602	69	23	1	21	2026-12-24 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3394	AK601	68	1	23	21	2026-12-24 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3411	AK602	69	23	1	21	2026-12-25 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3410	AK601	68	1	23	21	2026-12-25 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3427	AK602	69	23	1	21	2026-12-26 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3426	AK601	68	1	23	21	2026-12-26 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3443	AK602	69	23	1	21	2026-12-27 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3442	AK601	68	1	23	21	2026-12-27 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3459	AK602	69	23	1	21	2026-12-28 10:10:00	95	A1	1650.00	4000.00	Planlandi	0	\N		\N	\N	D15
+3458	AK601	68	1	23	21	2026-12-28 07:45:00	95	A16	1650.00	4000.00	Planlandi	0	\N		\N	\N	A1
+3343	AK604	65	24	1	20	2026-12-21 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3342	AK603	64	1	24	20	2026-12-21 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3359	AK604	65	24	1	20	2026-12-22 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3358	AK603	64	1	24	20	2026-12-22 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3375	AK604	65	24	1	20	2026-12-23 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3374	AK603	64	1	24	20	2026-12-23 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3391	AK604	65	24	1	20	2026-12-24 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3390	AK603	64	1	24	20	2026-12-24 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3407	AK604	65	24	1	20	2026-12-25 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3406	AK603	64	1	24	20	2026-12-25 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3423	AK604	65	24	1	20	2026-12-26 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3422	AK603	64	1	24	20	2026-12-26 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3439	AK604	65	24	1	20	2026-12-27 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3438	AK603	64	1	24	20	2026-12-27 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3455	AK604	65	24	1	20	2026-12-28 21:50:00	95	A1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3454	AK603	64	1	24	20	2026-12-28 19:30:00	95	C1	1600.00	3900.00	Planlandi	0	\N		\N	\N	A1
+3353	AK802	75	25	1	24	2026-12-21 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3352	AK801	74	1	25	24	2026-12-21 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3369	AK802	75	25	1	24	2026-12-22 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3368	AK801	74	1	25	24	2026-12-22 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3385	AK802	75	25	1	24	2026-12-23 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3384	AK801	74	1	25	24	2026-12-23 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3401	AK802	75	25	1	24	2026-12-24 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3400	AK801	74	1	25	24	2026-12-24 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3417	AK802	75	25	1	24	2026-12-25 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3416	AK801	74	1	25	24	2026-12-25 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3433	AK802	75	25	1	24	2026-12-26 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3432	AK801	74	1	25	24	2026-12-26 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3449	AK802	75	25	1	24	2026-12-27 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3448	AK801	74	1	25	24	2026-12-27 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3465	AK802	75	25	1	24	2026-12-28 10:50:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	B3
+3464	AK801	74	1	25	24	2026-12-28 08:45:00	75	A1	1500.00	3700.00	Planlandi	0	\N		\N	\N	A1
+3354	AK804	76	26	1	24	2026-12-21 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3351	AK803	73	1	26	24	2026-12-21 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3370	AK804	76	26	1	24	2026-12-22 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3367	AK803	73	1	26	24	2026-12-22 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3386	AK804	76	26	1	24	2026-12-23 16:20:00	75	A6	1550.00	3800.00	Planlandi	25	\N	Zincirleme rötar	\N	\N	A1
+3383	AK803	73	1	26	24	2026-12-23 14:15:00	75	B3	1550.00	3800.00	Planlandi	40	\N	Geç gelen aktarmalı yolcular	\N	\N	A6
+3402	AK804	76	26	1	24	2026-12-24 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3399	AK803	73	1	26	24	2026-12-24 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3418	AK804	76	26	1	24	2026-12-25 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3415	AK803	73	1	26	24	2026-12-25 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3434	AK804	76	26	1	24	2026-12-26 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3431	AK803	73	1	26	24	2026-12-26 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3450	AK804	76	26	1	24	2026-12-27 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3447	AK803	73	1	26	24	2026-12-27 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3466	AK804	76	26	1	24	2026-12-28 16:20:00	75	A6	1550.00	3800.00	Planlandi	0	\N		\N	\N	A1
+3463	AK803	73	1	26	24	2026-12-28 14:15:00	75	B3	1550.00	3800.00	Planlandi	0	\N		\N	\N	A6
+3350	AK706	72	27	1	22	2026-12-21 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3349	AK705	71	1	27	22	2026-12-21 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3366	AK706	72	27	1	22	2026-12-22 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3365	AK705	71	1	27	22	2026-12-22 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3382	AK706	72	27	1	22	2026-12-23 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3381	AK705	71	1	27	22	2026-12-23 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3398	AK706	72	27	1	22	2026-12-24 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3397	AK705	71	1	27	22	2026-12-24 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3414	AK706	72	27	1	22	2026-12-25 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3413	AK705	71	1	27	22	2026-12-25 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3430	AK706	72	27	1	22	2026-12-26 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3429	AK705	71	1	27	22	2026-12-26 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3446	AK706	72	27	1	22	2026-12-27 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3445	AK705	71	1	27	22	2026-12-27 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3462	AK706	72	27	1	22	2026-12-28 14:30:00	235	C1	4900.00	11500.00	Planlandi	0	\N		\N	\N	C2
+3461	AK705	71	1	27	22	2026-12-28 08:30:00	240	D19	4900.00	11500.00	Planlandi	0	\N		\N	\N	C1
+3344	AK710	66	29	1	20	2026-12-21 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3341	AK709	63	1	29	20	2026-12-21 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3360	AK710	66	29	1	20	2026-12-22 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3357	AK709	63	1	29	20	2026-12-22 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
 3376	AK710	66	29	1	20	2026-12-23 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
 3373	AK709	63	1	29	20	2026-12-23 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3392	AK710	66	29	1	20	2026-12-24 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3389	AK709	63	1	29	20	2026-12-24 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3408	AK710	66	29	1	20	2026-12-25 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3405	AK709	63	1	29	20	2026-12-25 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3424	AK710	66	29	1	20	2026-12-26 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3421	AK709	63	1	29	20	2026-12-26 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3440	AK710	66	29	1	20	2026-12-27 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3437	AK709	63	1	29	20	2026-12-27 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3456	AK710	66	29	1	20	2026-12-28 14:00:00	210	C1	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
+3453	AK709	63	1	29	20	2026-12-28 09:00:00	215	D11	4200.00	9900.00	Planlandi	0	\N		\N	\N	C1
 1089	AK202	8	4	1	2	2026-12-11 09:20:00	65	A1	1300.00	3200.00	Indi	0	\N		2026-12-11 09:20:00	2026-12-11 10:25:00	A1
 1083	AK201	7	1	4	2	2026-12-11 07:30:00	65	A1	1300.00	3200.00	Indi	0	\N		2026-12-11 07:30:00	2026-12-11 08:35:00	A1
 1097	AK504	24	4	1	6	2026-12-11 13:50:00	65	A1	1300.00	3200.00	Indi	0	\N		2026-12-11 13:50:00	2026-12-11 14:55:00	A1
@@ -6307,14 +8720,12 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3288	AK801	74	1	25	24	2026-12-17 08:45:00	75	A1	1500.00	3700.00	Indi	0	\N		2026-12-17 08:45:00	2026-12-17 10:00:00	A1
 3305	AK802	75	25	1	24	2026-12-18 10:50:00	75	A1	1500.00	3700.00	Indi	0	\N		2026-12-18 10:50:00	2026-12-18 12:05:00	B3
 3304	AK801	74	1	25	24	2026-12-18 08:45:00	75	A1	1500.00	3700.00	Indi	0	\N		2026-12-18 08:45:00	2026-12-18 10:00:00	A1
+1417	AK102	2	3	1	1	2026-12-22 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
 1412	AK101	1	1	3	1	2026-12-22 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
+3372	AK406	78	3	2	25	2026-12-22 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
+1442	AK101	1	1	3	1	2026-12-23 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1472	AK101	1	1	3	1	2026-12-24 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 1502	AK101	1	1	3	1	2026-12-25 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1532	AK101	1	1	3	1	2026-12-26 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1562	AK101	1	1	3	1	2026-12-27 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1442	AK101	1	1	3	1	2026-12-23 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
-1417	AK102	2	3	1	1	2026-12-22 08:50:00	70	A1	1450.00	3600.00	Planlandi	0	\N		\N	\N	A10
-3372	AK406	78	3	2	25	2026-12-22 11:00:00	75	A1	1250.00	1250.00	Planlandi	0	\N		\N	\N	A1
 3242	AK804	76	26	1	24	2026-12-14 16:20:00	75	A6	1550.00	3800.00	Indi	0	\N		2026-12-14 16:20:00	2026-12-14 17:35:00	A1
 3239	AK803	73	1	26	24	2026-12-14 14:15:00	75	B3	1550.00	3800.00	Indi	0	\N		2026-12-14 14:15:00	2026-12-14 15:30:00	A6
 3258	AK804	76	26	1	24	2026-12-15 16:20:00	75	A6	1550.00	3800.00	Indi	0	\N		2026-12-15 16:20:00	2026-12-15 17:35:00	A1
@@ -6326,6 +8737,8 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 3306	AK804	76	26	1	24	2026-12-18 16:20:00	75	A6	1550.00	3800.00	Indi	0	\N		2026-12-18 16:20:00	2026-12-18 17:35:00	A1
 3303	AK803	73	1	26	24	2026-12-18 14:15:00	75	B3	1550.00	3800.00	Indi	0	\N		2026-12-18 14:15:00	2026-12-18 15:30:00	A6
 3238	AK706	72	27	1	22	2026-12-14 14:30:00	235	C1	4900.00	11500.00	Indi	0	\N		2026-12-14 14:30:00	2026-12-14 18:25:00	C2
+1532	AK101	1	1	3	1	2026-12-26 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
+1562	AK101	1	1	3	1	2026-12-27 07:00:00	70	A4	2390.00	5934.00	Planlandi	0	\N		\N	\N	A1
 3237	AK705	71	1	27	22	2026-12-14 08:30:00	240	D19	4900.00	11500.00	Indi	0	\N		2026-12-14 08:30:00	2026-12-14 12:30:00	C1
 3254	AK706	72	27	1	22	2026-12-15 14:30:00	235	C1	4900.00	11500.00	Indi	0	\N		2026-12-15 14:30:00	2026-12-15 18:25:00	C2
 3253	AK705	71	1	27	22	2026-12-15 08:30:00	240	D19	4900.00	11500.00	Indi	0	\N		2026-12-15 08:30:00	2026-12-15 12:30:00	C1
@@ -6407,12 +8820,12 @@ COPY public.sefer (id, sefer_no, program_id, kalkis_id, varis_id, ucak_id, kalki
 1166	AK106	6	3	1	1	2026-12-13 19:00:00	70	A1	1550.00	3800.00	Indi	0	\N		2026-12-13 19:00:00	2026-12-13 20:10:00	A1
 1161	AK105	5	1	3	1	2026-12-13 17:00:00	70	A16	1550.00	3800.00	Indi	0	\N		2026-12-13 17:00:00	2026-12-13 18:10:00	A1
 1038	AK204	10	4	1	2	2026-12-09 14:50:00	65	B13	1250.00	3100.00	Iptal	0	\N	Hava muhalefeti nedeniyle iptal	\N	\N	\N
-3380	AK708	70	28	1	21	2026-12-23 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
-3377	AK707	67	1	28	21	2026-12-23 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3348	AK708	70	28	1	21	2026-12-21 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3345	AK707	67	1	28	21	2026-12-21 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3364	AK708	70	28	1	21	2026-12-22 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3361	AK707	67	1	28	21	2026-12-22 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+3380	AK708	70	28	1	21	2026-12-23 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
+3377	AK707	67	1	28	21	2026-12-23 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3396	AK708	70	28	1	21	2026-12-24 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3393	AK707	67	1	28	21	2026-12-24 14:00:00	185	D15	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
 3412	AK708	70	28	1	21	2026-12-25 18:30:00	180	C1	3900.00	9500.00	Planlandi	0	\N		\N	\N	C1
@@ -7086,6 +9499,44 @@ COPY public.sefer_ekibi (sefer_id, calisan_id, gorev) FROM stdin;
 1376	123	Kabin Memuru
 1371	45	Birinci Subay
 1380	45	Birinci Subay
+3469	511	Kaptan
+3469	512	Birinci Subay
+3469	464	Kabin Amiri
+3469	159	Kabin Memuru
+3469	480	Kabin Memuru
+3469	488	Kabin Memuru
+3472	511	Kaptan
+3472	512	Birinci Subay
+3472	464	Kabin Amiri
+3472	159	Kabin Memuru
+3472	480	Kabin Memuru
+3472	488	Kabin Memuru
+3538	514	Kaptan
+3538	513	Birinci Subay
+3538	467	Kabin Amiri
+3538	116	Kabin Memuru
+3538	133	Kabin Memuru
+3538	134	Kabin Memuru
+3539	514	Kaptan
+3539	513	Birinci Subay
+3539	467	Kabin Amiri
+3539	116	Kabin Memuru
+3539	133	Kabin Memuru
+3539	134	Kabin Memuru
+3541	511	Kaptan
+3541	515	Birinci Subay
+3541	69	Kabin Amiri
+3541	84	Kabin Memuru
+3541	94	Kabin Memuru
+3541	99	Kabin Memuru
+3541	108	Kabin Memuru
+3542	511	Kaptan
+3542	515	Birinci Subay
+3542	69	Kabin Amiri
+3542	84	Kabin Memuru
+3542	94	Kabin Memuru
+3542	99	Kabin Memuru
+3542	108	Kabin Memuru
 1471	14	Kaptan
 1471	18	Birinci Subay
 1471	72	Kabin Amiri
@@ -13732,6 +16183,18 @@ COPY public.sefer_ekibi (sefer_id, calisan_id, gorev) FROM stdin;
 3375	456	Birinci Subay
 3326	482	Kabin Memuru
 3327	482	Kabin Memuru
+3533	441	Kaptan
+3533	516	Birinci Subay
+3533	465	Kabin Amiri
+3533	24	Kabin Memuru
+3533	83	Kabin Memuru
+3533	89	Kabin Memuru
+3536	441	Kaptan
+3536	516	Birinci Subay
+3536	465	Kabin Amiri
+3536	24	Kabin Memuru
+3536	83	Kabin Memuru
+3536	89	Kabin Memuru
 3109	34	Kaptan
 3110	34	Kaptan
 3109	33	Birinci Subay
@@ -15827,15 +18290,7 @@ COPY public.sezon_tarifesi (id, ad, baslangic, bitis, carpan, talep_carpani) FRO
 4	Yaz sezonu	2027-06-01	2027-09-15	1.35	1.30
 1	Kış (normal)	2026-11-01	2026-12-19	2.00	0.85
 6	sonbahar	2027-09-01	2027-11-30	0.50	1.00
-5	yaz	2026-12-18	2027-01-18	3.00	3.00
-\.
-
-
---
--- Data for Name: sikayet; Type: TABLE DATA; Schema: public; Owner: -
---
-
-COPY public.sikayet (id, yolcu_id, konu, durum, tarih) FROM stdin;
+5	yaz	2026-12-18	2027-01-18	1.00	1.00
 \.
 
 
@@ -16155,31 +18610,6 @@ COPY public.standby (id, calisan_id, tarih, yer, baslangic, bitis, durum, sefer_
 1975	22	2027-01-01	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 1976	110	2027-01-01	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 1977	109	2027-01-01	Ev	11:00:00	23:00:00	Bekliyor	\N
-1978	30	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1979	32	2027-01-02	Ev	11:00:00	23:00:00	Bekliyor	\N
-1980	43	2027-01-02	Ev	05:00:00	17:00:00	Bekliyor	\N
-1981	27	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1982	3	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1983	31	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1984	39	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1985	60	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1986	52	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1987	47	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1988	57	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1989	62	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1990	64	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1991	63	2027-01-02	Ev	05:00:00	17:00:00	Bekliyor	\N
-1992	61	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1993	466	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1994	68	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1995	71	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1996	73	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1997	91	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1998	22	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-1999	95	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
-2000	107	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-2001	113	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-2002	93	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 2003	44	2027-01-03	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 2004	14	2027-01-03	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 2005	43	2027-01-03	Havalimani	05:00:00	17:00:00	Bekliyor	\N
@@ -16324,6 +18754,31 @@ COPY public.standby (id, calisan_id, tarih, yer, baslangic, bitis, durum, sefer_
 2144	90	2027-01-09	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 2145	119	2027-01-09	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 2146	114	2027-01-09	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2375	32	2027-01-02	Ev	05:00:00	17:00:00	Bekliyor	\N
+2376	30	2027-01-02	Ev	11:00:00	23:00:00	Bekliyor	\N
+2377	43	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2378	512	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2379	3	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2380	39	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2381	27	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2382	50	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2383	52	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2384	55	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2385	53	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2386	66	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2387	64	2027-01-02	Ev	11:00:00	23:00:00	Bekliyor	\N
+2388	63	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2389	61	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2390	19	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2391	68	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2392	70	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2393	74	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2394	113	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2395	117	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2396	93	2027-01-02	Havalimani	05:00:00	17:00:00	Bekliyor	\N
+2397	100	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2398	125	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+2399	136	2027-01-02	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 \.
 
 
@@ -16370,9 +18825,9 @@ COPY public.ucak (id, kuyruk_no, model_id, uretim_yili, toplam_ucus_saati, son_a
 25	TC-AKK	4	2019	11300.0	10650.0	2026-10-05	Aktif	7500.0
 5	TC-AKE	3	2012	41800.0	41060.0	2026-12-13	Aktif	37500.0
 2	TC-AKB	3	2015	32100.0	32100.0	2026-12-15	Aktif	30000.0
-1	TC-AKA	1	2019	14200.0	13650.0	2026-10-31	Aktif	7500.0
 4	TC-AKD	4	2018	15400.0	15100.0	2026-08-22	Aktif	15000.0
 21	TC-AKI	1	2022	5403.1	4900.0	2026-11-02	Aktif	0.0
+1	TC-AKA	1	2019	14200.0	13650.0	2026-10-31	Aktif	7500.0
 \.
 
 
@@ -16608,602 +19063,605 @@ COPY public.vardiya (id, calisan_id, tarih, tur, gorev_yeri) FROM stdin;
 --
 
 COPY public.yolcu (id, tc, ad_soyad, telefon, kara_liste) FROM stdin;
-2	23456789012	Elif Arslan	05332223344	f
-6225	61049295775	Ece Yılmaz	05334446225	f
-4	45678901234	Kara Liste Örneği	05554445566	t
-5	60000000001	Kerem Kurt	05000007919	f
-6226	61049303694	Emre Yılmaz	05334446226	f
-6009	70000000001	Nazan Bayram	05325550001	f
-6010	70000000002	Orhan Çınar	05325550002	f
-6011	70000000003	Berna Duman	05325550003	f
-6012	70000000004	Kaya Erkan	05325550004	f
-6013	70000000005	Tülin Fidan	05325550005	f
-6227	61049311613	Selin Yılmaz	05334446227	f
-6228	61049319532	Burak Yılmaz	05334446228	f
-6229	61049327451	Deniz Yılmaz	05334446229	f
-6230	61049335370	Ali Kaya	05334446230	f
-6231	61049343289	Ayşe Kaya	05334446231	f
-6232	61049351208	Mehmet Kaya	05334446232	f
-6233	61049359127	Zeynep Kaya	05334446233	f
-6234	61049367046	Mustafa Kaya	05334446234	f
-6235	61049374965	Elif Kaya	05334446235	f
-6236	61049382884	Ahmet Kaya	05334446236	f
-6237	61049390803	Fatma Kaya	05334446237	f
-6238	61049398722	Can Kaya	05334446238	f
-6239	61049406641	Ece Kaya	05334446239	f
-6240	61049414560	Emre Kaya	05334446240	f
-6241	61049422479	Selin Kaya	05334446241	f
-6242	61049430398	Burak Kaya	05334446242	f
-6243	61049438317	Deniz Kaya	05334446243	f
-29	60000000025	Hasan Bulut	05000197975	f
-30	60000000026	Deniz Demir	05000205894	f
-6244	61049446236	Ali Demir	05334446244	f
-6245	61049454155	Ayşe Demir	05334446245	f
-6246	61049462074	Mehmet Demir	05334446246	f
-6247	61049469993	Zeynep Demir	05334446247	f
-6248	61049477912	Mustafa Demir	05334446248	f
-6249	61049485831	Elif Demir	05334446249	f
-6033	70000000025	Tülin Bayram	05325550025	f
-6034	70000000026	Rıza Çınar	05325550026	f
-6035	70000000027	Melek Duman	05325550027	f
-6036	70000000028	Cengiz Erkan	05325550028	f
-6037	70000000029	Aylin Fidan	05325550029	f
-6250	61049493750	Ahmet Demir	05334446250	f
-6251	61049501669	Fatma Demir	05334446251	f
-6252	61049509588	Can Demir	05334446252	f
-6253	61049517507	Ece Demir	05334446253	f
-6254	61049525426	Emre Demir	05334446254	f
-6255	61049533345	Selin Demir	05334446255	f
-6256	61049541264	Burak Demir	05334446256	f
-6257	61049549183	Deniz Demir	05334446257	f
-6258	61049557102	Ali Şahin	05334446258	f
-6259	61049565021	Ayşe Şahin	05334446259	f
-6260	61049572940	Mehmet Şahin	05334446260	f
-53	60000000049	Melis Sarı	05000388031	f
-54	60000000050	Emre Doğan	05000395950	f
-6261	61049580859	Zeynep Şahin	05334446261	f
-6262	61049588778	Mustafa Şahin	05334446262	f
-57	60000000053	Yusuf Erdoğan	05000419707	f
-58	60000000054	Zeynep Tunç	05000427626	f
-6263	61049596697	Elif Şahin	05334446263	f
-6264	61049604616	Ahmet Şahin	05334446264	f
-6265	61049612535	Fatma Şahin	05334446265	f
-6266	61049620454	Can Şahin	05334446266	f
-6267	61049628373	Ece Şahin	05334446267	f
-6268	61049636292	Emre Şahin	05334446268	f
-6269	61049644211	Selin Şahin	05334446269	f
-6270	61049652130	Burak Şahin	05334446270	f
-6271	61049660049	Deniz Şahin	05334446271	f
-6272	61049667968	Ali Çelik	05334446272	f
-6273	61049675887	Ayşe Çelik	05334446273	f
-6274	61049683806	Mehmet Çelik	05334446274	f
-6275	61049691725	Zeynep Çelik	05334446275	f
-6276	61049699644	Mustafa Çelik	05334446276	f
-6277	61049707563	Elif Çelik	05334446277	f
-6278	61049715482	Ahmet Çelik	05334446278	f
-6279	61049723401	Fatma Çelik	05334446279	f
-6280	61049731320	Can Çelik	05334446280	f
-6281	61049739239	Ece Çelik	05334446281	f
-6282	61049747158	Emre Çelik	05334446282	f
-79	60000000075	Serkan Toprak	05000593925	f
-6283	61049755077	Selin Çelik	05334446283	f
-81	60000000077	Mehmet Uçar	05000609763	f
-82	60000000078	Onur Öztürk	05000617682	f
-83	60000000079	Büşra Aksoy	05000625601	f
-6284	61049762996	Burak Çelik	05334446284	f
-6285	61049770915	Deniz Çelik	05334446285	f
-6286	61049778834	Ali Yıldız	05334446286	f
-6287	61049786753	Ayşe Yıldız	05334446287	f
-6288	61049794672	Mehmet Yıldız	05334446288	f
-6289	61049802591	Zeynep Yıldız	05334446289	f
-6290	61049810510	Mustafa Yıldız	05334446290	f
-6291	61049818429	Elif Yıldız	05334446291	f
-6292	61049826348	Ahmet Yıldız	05334446292	f
-6293	61049834267	Fatma Yıldız	05334446293	f
-6294	61049842186	Can Yıldız	05334446294	f
-6295	61049850105	Ece Yıldız	05334446295	f
-6296	61049858024	Emre Yıldız	05334446296	f
-6297	61049865943	Selin Yıldız	05334446297	f
-6298	61049873862	Burak Yıldız	05334446298	f
-6299	61049881781	Deniz Yıldız	05334446299	f
-6300	61049889700	Ali Aydın	05334446300	f
-6301	61049897619	Ayşe Aydın	05334446301	f
-6302	61049905538	Mehmet Aydın	05334446302	f
-6303	61049913457	Zeynep Aydın	05334446303	f
-6304	61049921376	Mustafa Aydın	05334446304	f
-6305	61049929295	Elif Aydın	05334446305	f
-106	60000000102	İbrahim Koç	05000807738	f
-107	60000000103	Kaan Bozkurt	05000815657	f
-6306	61049937214	Ahmet Aydın	05334446306	f
-6307	61049945133	Fatma Aydın	05334446307	f
-6308	61049953052	Can Aydın	05334446308	f
-110	60000000106	Deniz Çelik	05000839414	f
-6309	61049960971	Ece Aydın	05334446309	f
-6310	61049968890	Emre Aydın	05334446310	f
-6311	61049976809	Selin Aydın	05334446311	f
-6312	61049984728	Burak Aydın	05334446312	f
-6313	61049992647	Deniz Aydın	05334446313	f
-6314	61050000566	Ali Öztürk	05334446314	f
-6315	61050008485	Ayşe Öztürk	05334446315	f
-6316	61050016404	Mehmet Öztürk	05334446316	f
-6317	70000000030	Selim Gezer	05325550030	f
-6318	70000000031	Nazan Hızlı	05325550031	f
-6319	70000000032	Orhan Aktaş	05325550032	f
-6320	70000000033	Berna Bayram	05325550033	f
-6321	70000000034	Kaya Çınar	05325550034	f
-134	60000000130	Emre Aslan	05001029470	f
-135	60000000131	Elif Uçar	05001037389	f
-158	60000000154	Mustafa Özer	05001219526	f
-159	60000000155	Serkan Keskin	05001227445	f
-162	60000000158	Onur Özdemir	05001251202	f
-163	60000000159	Büşra Tekin	05001259121	f
-184	60000000180	Ayşe Aksoy	05001425420	f
-186	60000000182	İbrahim Özkan	05001441258	f
-187	60000000183	Kaan Avcı	05001449177	f
-188	60000000184	Pelin Kılıç	05001457096	f
-211	60000000207	Burak Çelik	05001639233	f
-212	60000000208	Emine Özer	05001647152	f
-215	60000000211	Elif Güler	05001670909	f
-6105	61000546411	Deniz Çelik	05334440069	f
-6106	61000554330	Ali Yıldız	05334440070	f
-6107	61000562249	Ayşe Yıldız	05334440071	f
-6108	61000570168	Mehmet Yıldız	05334440072	f
-6109	61000578087	Zeynep Yıldız	05334440073	f
-6110	61000586006	Mustafa Yıldız	05334440074	f
-6111	61000593925	Elif Yıldız	05334440075	f
-6112	61000601844	Ahmet Yıldız	05334440076	f
-6113	61000609763	Fatma Yıldız	05334440077	f
-6114	61000617682	Can Yıldız	05334440078	f
-6115	61000625601	Ece Yıldız	05334440079	f
-6116	61000633520	Emre Yıldız	05334440080	f
-6117	61000641439	Selin Yıldız	05334440081	f
-6118	61000649358	Burak Yıldız	05334440082	f
-6119	61000657277	Deniz Yıldız	05334440083	f
-6120	61000665196	Ali Aydın	05334440084	f
-6121	61000673115	Ayşe Aydın	05334440085	f
-239	60000000235	Serkan Yılmaz	05001860965	f
-240	60000000236	Selin Kurt	05001868884	f
-6122	61000681034	Mehmet Aydın	05334440086	f
-6123	61000688953	Zeynep Aydın	05334440087	f
-6124	61000696872	Mustafa Aydın	05334440088	f
-6125	61000704791	Elif Aydın	05334440089	f
-6126	61000712710	Ahmet Aydın	05334440090	f
-6127	61000720629	Fatma Aydın	05334440091	f
-6128	61000728548	Can Aydın	05334440092	f
-6129	61000736467	Ece Aydın	05334440093	f
-6130	61000744386	Emre Aydın	05334440094	f
-6131	61000752305	Selin Aydın	05334440095	f
-6132	61000760224	Burak Aydın	05334440096	f
-6133	61000768143	Deniz Aydın	05334440097	f
-6134	61000776062	Ali Öztürk	05334440098	f
-6135	61000783981	Ayşe Öztürk	05334440099	f
-6136	61000791900	Mehmet Öztürk	05334440100	f
-6137	61000799819	Zeynep Öztürk	05334440101	f
-6138	61000807738	Mustafa Öztürk	05334440102	f
-6139	61000815657	Elif Öztürk	05334440103	f
-6140	61000823576	Ahmet Öztürk	05334440104	f
-6141	61000831495	Fatma Öztürk	05334440105	f
-6142	61000839414	Can Öztürk	05334440106	f
-263	60000000259	Murat Özdemir	05002051021	f
-264	60000000260	Ayşe Tekin	05002058940	f
-267	60000000263	Kaan Ateş	05002082697	f
-6143	61000847333	Ece Öztürk	05334440107	f
-6144	61000855252	Emre Öztürk	05334440108	f
-6145	61000863171	Selin Öztürk	05334440109	f
-6146	61000871090	Burak Öztürk	05334440110	f
-6147	61000879009	Deniz Öztürk	05334440111	f
-6148	61000886928	Ali Arslan	05334440112	f
-6149	61000894847	Ayşe Arslan	05334440113	f
-6150	61000902766	Mehmet Arslan	05334440114	f
-6151	61000910685	Zeynep Arslan	05334440115	f
-6152	61000918604	Mustafa Arslan	05334440116	f
-6153	61000926523	Elif Arslan	05334440117	f
-6155	61000942361	Fatma Arslan	05334440119	f
-6156	61000950280	Can Arslan	05334440120	f
-6157	61000958199	Ece Arslan	05334440121	f
-6158	61000966118	Emre Arslan	05334440122	f
-6159	61000974037	Selin Arslan	05334440123	f
-6160	61000981956	Burak Arslan	05334440124	f
-6161	61000989875	Deniz Arslan	05334440125	f
-6162	61000997794	Ali Doğan	05334440126	f
-6163	61001005713	Ayşe Doğan	05334440127	f
-289	60000000285	Merve Kılıç	05002256915	f
-291	60000000287	Burak Yıldırım	05002272753	f
-6164	61001013632	Mehmet Doğan	05334440128	f
-6165	61001021551	Zeynep Doğan	05334440129	f
-6166	61001029470	Mustafa Doğan	05334440130	f
-6167	61001037389	Elif Doğan	05334440131	f
-6168	61001045308	Ahmet Doğan	05334440132	f
-6169	61001053227	Fatma Doğan	05334440133	f
-6170	61001061146	Can Doğan	05334440134	f
-6171	61001069065	Ece Doğan	05334440135	f
-6172	61001076984	Emre Doğan	05334440136	f
-6173	61001084903	Selin Doğan	05334440137	f
-6174	61001092822	Burak Doğan	05334440138	f
-6175	61001100741	Deniz Doğan	05334440139	f
-6176	61001108660	Ali Koç	05334440140	f
-6177	61001116579	Ayşe Koç	05334440141	f
-6178	61001124498	Mehmet Koç	05334440142	f
-6179	61001132417	Zeynep Koç	05334440143	f
-6180	61001140336	Mustafa Koç	05334440144	f
-6181	61001148255	Elif Koç	05334440145	f
-6182	61001156174	Ahmet Koç	05334440146	f
-6183	61001164093	Fatma Koç	05334440147	f
-316	60000000312	Tolga Kaplan	05002470728	f
-317	60000000313	Ebru Aydın	05002478647	f
-6184	61001172012	Can Koç	05334440148	f
-6185	61001179931	Ece Koç	05334440149	f
-6186	61001187850	Emre Koç	05334440150	f
-6187	61001195769	Selin Koç	05334440151	f
-6188	61001203688	Burak Koç	05334440152	f
-6189	61001211607	Deniz Koç	05334440153	f
-6190	61001219526	Ali Kurt	05334440154	f
-6191	61001227445	Ayşe Kurt	05334440155	f
-6192	61001235364	Mehmet Kurt	05334440156	f
-6193	61001243283	Zeynep Kurt	05334440157	f
-6194	61001251202	Mustafa Kurt	05334440158	f
-6195	61001259121	Elif Kurt	05334440159	f
-6196	61001267040	Ahmet Kurt	05334440160	f
-6197	61001274959	Fatma Kurt	05334440161	f
-6198	61001282878	Can Kurt	05334440162	f
-6199	61001290797	Ece Kurt	05334440163	f
-6200	61001298716	Emre Kurt	05334440164	f
-6201	61001306635	Selin Kurt	05334440165	f
-6202	61001314554	Burak Kurt	05334440166	f
-6203	61001322473	Deniz Kurt	05334440167	f
-6204	61001330392	Ali Yılmaz	05334440168	f
-6205	61001338311	Ayşe Yılmaz	05334440169	f
-6206	61001346230	Mehmet Yılmaz	05334440170	f
-6207	61001354149	Zeynep Yılmaz	05334440171	f
-6208	61001362068	Mustafa Yılmaz	05334440172	f
-6209	61001369987	Elif Yılmaz	05334440173	f
-6210	61001377906	Ahmet Yılmaz	05334440174	f
-6211	61001385825	Fatma Yılmaz	05334440175	f
-6212	61001393744	Can Yılmaz	05334440176	f
-6213	61001401663	Ece Yılmaz	05334440177	f
-6214	61001409582	Emre Yılmaz	05334440178	f
-6215	61001417501	Selin Yılmaz	05334440179	f
-6216	61001425420	Burak Yılmaz	05334440180	f
-6217	61001433339	Deniz Yılmaz	05334440181	f
-6218	61001441258	Ali Kaya	05334440182	f
-341	60000000337	Fatma Kurt	05002668703	f
-6154	61000934442	Ahmet Arslan	05334440118	f
-6219	61001449177	Ayşe Kaya	05334440183	f
-6220	61001457096	Mehmet Kaya	05334440184	f
-6221	61001465015	Zeynep Kaya	05334440185	f
-6222	61001472934	Mustafa Kaya	05334440186	f
-6223	61001480853	Elif Kaya	05334440187	f
-6224	61001488772	Ahmet Kaya	05334440188	f
-368	60000000364	Can Ateş	05002882516	f
-369	60000000365	Merve Çetin	05002890435	f
-394	60000000390	Gizem Tunç	05003088410	f
-396	60000000392	Tolga Bozkurt	05003104248	f
-421	60000000417	Fatma Şimşek	05003302223	f
-422	60000000418	Ceren Toprak	05003310142	f
-6322	60000099001	kadir	05000099001	f
-473	60000000469	Barış Aksoy	05003714011	f
-474	60000000470	Gizem Kaya	05003721930	f
-499	60000000495	Gamze Ünal	05003919905	f
-526	60000000522	Esra Öztürk	05004133718	f
-527	60000000523	Sibel Aksoy	05004141637	f
-6323	60000099002	mehdi	05000099002	f
-578	60000000574	Zeynep Kılıç	05004545506	f
-579	60000000575	Gamze Acar	05004553425	f
-604	60000000600	Ahmet Kara	05004751400	f
-631	60000000627	Derya Sarı	05004965213	f
-656	60000000652	İpek Polat	05005163188	f
-6324	61050079756	Emre Öztürk	05334446324	f
-6325	61050087675	Selin Öztürk	05334446325	f
-6326	61050095594	Burak Öztürk	05334446326	f
-6327	61050103513	Deniz Öztürk	05334446327	f
-6328	61050111432	Ali Arslan	05334446328	f
-6329	61050119351	Ayşe Arslan	05334446329	f
-6330	61050127270	Mehmet Arslan	05334446330	f
-6331	61050135189	Zeynep Arslan	05334446331	f
-6332	61050143108	Mustafa Arslan	05334446332	f
-6333	61050151027	Elif Arslan	05334446333	f
-6334	61050158946	Ahmet Arslan	05334446334	f
-6335	61050166865	Fatma Arslan	05334446335	f
-6336	61050174784	Can Arslan	05334446336	f
-6337	61050182703	Ece Arslan	05334446337	f
-6338	61050190622	Emre Arslan	05334446338	f
-6339	61050198541	Selin Arslan	05334446339	f
-6340	61050206460	Burak Arslan	05334446340	f
-6341	61050214379	Deniz Arslan	05334446341	f
-6342	61050222298	Ali Doğan	05334446342	f
-6343	61050230217	Ayşe Doğan	05334446343	f
-6344	61050238136	Mehmet Doğan	05334446344	f
-6345	61050246055	Zeynep Doğan	05334446345	f
-6346	61050253974	Mustafa Doğan	05334446346	f
-6347	61050261893	Elif Doğan	05334446347	f
-6348	61050269812	Ahmet Doğan	05334446348	f
-6349	61050277731	Fatma Doğan	05334446349	f
-683	60000000679	Büşra Tunç	05005377001	f
-6350	61050285650	Can Doğan	05334446350	f
-6351	61050293569	Ece Doğan	05334446351	f
-6352	61050301488	Emre Doğan	05334446352	f
-6353	61050309407	Selin Doğan	05334446353	f
-6354	61050317326	Burak Doğan	05334446354	f
-6355	61050325245	Deniz Doğan	05334446355	f
-6356	61050333164	Ali Koç	05334446356	f
-6357	61050341083	Ayşe Koç	05334446357	f
-6358	61050349002	Mehmet Koç	05334446358	f
-6359	61050356921	Zeynep Koç	05334446359	f
-6360	61050364840	Mustafa Koç	05334446360	f
-6361	61050372759	Elif Koç	05334446361	f
-6362	61050380678	Ahmet Koç	05334446362	f
-6363	61050388597	Fatma Koç	05334446363	f
-6364	61050396516	Can Koç	05334446364	f
-6365	61050404435	Ece Koç	05334446365	f
-6366	61050412354	Emre Koç	05334446366	f
-6367	61050420273	Selin Koç	05334446367	f
-6368	61050428192	Burak Koç	05334446368	f
-6369	61050436111	Deniz Koç	05334446369	f
-6370	61050444030	Ali Kurt	05334446370	f
-6371	61050451949	Ayşe Kurt	05334446371	f
-6372	61050459868	Mehmet Kurt	05334446372	f
-6373	61050467787	Zeynep Kurt	05334446373	f
-6374	61050475706	Mustafa Kurt	05334446374	f
-6375	61050483625	Elif Kurt	05334446375	f
-6376	61050491544	Ahmet Kurt	05334446376	f
-6377	61050499463	Fatma Kurt	05334446377	f
-6378	61050507382	Can Kurt	05334446378	f
-6379	61050515301	Ece Kurt	05334446379	f
-6380	61050523220	Emre Kurt	05334446380	f
-6381	61050531139	Selin Kurt	05334446381	f
-6382	61050539058	Burak Kurt	05334446382	f
-6383	61050546977	Deniz Kurt	05334446383	f
-6384	61050554896	Ali Yılmaz	05334446384	f
-6385	61050562815	Ayşe Yılmaz	05334446385	f
-6386	61050570734	Mehmet Yılmaz	05334446386	f
-6387	61050578653	Zeynep Yılmaz	05334446387	f
-6388	61050586572	Mustafa Yılmaz	05334446388	f
-6389	61050594491	Elif Yılmaz	05334446389	f
-6390	61050602410	Ahmet Yılmaz	05334446390	f
-6391	61050610329	Fatma Yılmaz	05334446391	f
-6392	61050618248	Can Yılmaz	05334446392	f
-6393	61050626167	Ece Yılmaz	05334446393	f
-6394	61050634086	Emre Yılmaz	05334446394	f
-6395	61050642005	Selin Yılmaz	05334446395	f
-6396	61050649924	Burak Yılmaz	05334446396	f
-6397	61050657843	Deniz Yılmaz	05334446397	f
-6398	61050665762	Ali Kaya	05334446398	f
-6399	61050673681	Ayşe Kaya	05334446399	f
-6400	61050681600	Mehmet Kaya	05334446400	f
-6401	61050689519	Zeynep Kaya	05334446401	f
-6402	61050697438	Mustafa Kaya	05334446402	f
-6403	61050705357	Elif Kaya	05334446403	f
-6404	61050713276	Ahmet Kaya	05334446404	f
-6405	61050721195	Fatma Kaya	05334446405	f
-6406	61050729114	Can Kaya	05334446406	f
-6407	61050737033	Ece Kaya	05334446407	f
-6408	61050744952	Emre Kaya	05334446408	f
-6409	61050752871	Selin Kaya	05334446409	f
-6410	61050760790	Burak Kaya	05334446410	f
-6411	61050768709	Deniz Kaya	05334446411	f
-6412	61050776628	Ali Demir	05334446412	f
-6413	61050784547	Ayşe Demir	05334446413	f
-6414	61050792466	Mehmet Demir	05334446414	f
-6415	70000000035	Tülin Duman	05325550035	f
-6416	70000000036	Rıza Erkan	05325550036	f
-6417	70000000037	Melek Fidan	05325550037	f
-6418	70000000038	Cengiz Gezer	05325550038	f
-6419	70000000039	Aylin Hızlı	05325550039	f
-6420	70000000040	Selim Aktaş	05325550040	f
-6421	70000000041	Nazan Bayram	05325550041	f
-6422	70000000042	Orhan Çınar	05325550042	f
-6423	70000000043	Berna Duman	05325550043	f
-6424	70000000044	Kaya Erkan	05325550044	f
-6425	61050879575	Deniz Demir	05334446425	f
-6426	61050887494	Ali Şahin	05334446426	f
-6427	61050895413	Ayşe Şahin	05334446427	f
-6428	61050903332	Mehmet Şahin	05334446428	f
-6429	61050911251	Zeynep Şahin	05334446429	f
-6430	61050919170	Mustafa Şahin	05334446430	f
-6431	61050927089	Elif Şahin	05334446431	f
-6432	61050935008	Ahmet Şahin	05334446432	f
-6433	61050942927	Fatma Şahin	05334446433	f
-6434	61050950846	Can Şahin	05334446434	f
-6435	61050958765	Ece Şahin	05334446435	f
-6436	61050966684	Emre Şahin	05334446436	f
-6437	61050974603	Selin Şahin	05334446437	f
-6438	61050982522	Burak Şahin	05334446438	f
-6439	61050990441	Deniz Şahin	05334446439	f
-6440	61050998360	Ali Çelik	05334446440	f
-6441	61051006279	Ayşe Çelik	05334446441	f
-6442	61051014198	Mehmet Çelik	05334446442	f
-6443	61051022117	Zeynep Çelik	05334446443	f
-6444	61051030036	Mustafa Çelik	05334446444	f
-6445	61051037955	Elif Çelik	05334446445	f
-6446	61051045874	Ahmet Çelik	05334446446	f
-6447	61051053793	Fatma Çelik	05334446447	f
-6448	61051061712	Can Çelik	05334446448	f
-6449	61051069631	Ece Çelik	05334446449	f
-6450	61051077550	Emre Çelik	05334446450	f
-6451	61051085469	Selin Çelik	05334446451	f
-6452	61051093388	Burak Çelik	05334446452	f
-6453	61051101307	Deniz Çelik	05334446453	f
-6454	61051109226	Ali Yıldız	05334446454	f
-6455	61051117145	Ayşe Yıldız	05334446455	f
-6456	61051125064	Mehmet Yıldız	05334446456	f
-6457	61051132983	Zeynep Yıldız	05334446457	f
-6458	61051140902	Mustafa Yıldız	05334446458	f
-6459	61051148821	Elif Yıldız	05334446459	f
-6460	61051156740	Ahmet Yıldız	05334446460	f
-6461	61051164659	Fatma Yıldız	05334446461	f
-6462	61051172578	Can Yıldız	05334446462	f
-6463	61051180497	Ece Yıldız	05334446463	f
-6464	61051188416	Emre Yıldız	05334446464	f
-6465	61051196335	Selin Yıldız	05334446465	f
-6466	61051204254	Burak Yıldız	05334446466	f
-6467	61051212173	Deniz Yıldız	05334446467	f
-6468	61051220092	Ali Aydın	05334446468	f
-6469	61051228011	Ayşe Aydın	05334446469	f
-6470	61051235930	Mehmet Aydın	05334446470	f
-6471	61051243849	Zeynep Aydın	05334446471	f
-6472	61051251768	Mustafa Aydın	05334446472	f
-6473	61051259687	Elif Aydın	05334446473	f
-6474	61051267606	Ahmet Aydın	05334446474	f
-6475	61051275525	Fatma Aydın	05334446475	f
-6476	61051283444	Can Aydın	05334446476	f
-6477	61051291363	Ece Aydın	05334446477	f
-6478	61051299282	Emre Aydın	05334446478	f
-6479	61051307201	Selin Aydın	05334446479	f
-6480	61051315120	Burak Aydın	05334446480	f
-6481	61051323039	Deniz Aydın	05334446481	f
-6482	61051330958	Ali Öztürk	05334446482	f
-6483	61051338877	Ayşe Öztürk	05334446483	f
-6484	61051346796	Mehmet Öztürk	05334446484	f
-6485	61051354715	Zeynep Öztürk	05334446485	f
-6486	61051362634	Mustafa Öztürk	05334446486	f
-6487	61051370553	Elif Öztürk	05334446487	f
-6488	61051378472	Ahmet Öztürk	05334446488	f
-6489	61051386391	Fatma Öztürk	05334446489	f
-6490	61051394310	Can Öztürk	05334446490	f
-6491	61051402229	Ece Öztürk	05334446491	f
-6492	61051410148	Emre Öztürk	05334446492	f
-6493	61051418067	Selin Öztürk	05334446493	f
-6494	61051425986	Burak Öztürk	05334446494	f
-6495	61051433905	Deniz Öztürk	05334446495	f
-6496	61051441824	Ali Arslan	05334446496	f
-6497	61051449743	Ayşe Arslan	05334446497	f
-6498	61051457662	Mehmet Arslan	05334446498	f
-6499	61051465581	Zeynep Arslan	05334446499	f
-6500	61051473500	Mustafa Arslan	05334446500	f
-6501	61051481419	Elif Arslan	05334446501	f
-6502	61051489338	Ahmet Arslan	05334446502	f
-6503	61051497257	Fatma Arslan	05334446503	f
-6504	61051505176	Can Arslan	05334446504	f
-6505	61051513095	Ece Arslan	05334446505	f
-6506	61051521014	Emre Arslan	05334446506	f
-6507	61051528933	Selin Arslan	05334446507	f
-6508	61051536852	Burak Arslan	05334446508	f
-6509	61051544771	Deniz Arslan	05334446509	f
-6510	61051552690	Ali Doğan	05334446510	f
-6511	61051560609	Ayşe Doğan	05334446511	f
-6512	61051568528	Mehmet Doğan	05334446512	f
-6513	61051576447	Zeynep Doğan	05334446513	f
-6514	61051584366	Mustafa Doğan	05334446514	f
-6515	61051592285	Elif Doğan	05334446515	f
-6516	70000000045	Tülin Fidan	05325550045	f
-6517	70000000046	Rıza Gezer	05325550046	f
-6518	70000000047	Melek Hızlı	05325550047	f
-6519	70000000048	Cengiz Aktaş	05325550048	f
-6520	70000000049	Aylin Bayram	05325550049	f
-6521	70000000050	Selim Çınar	05325550050	f
-6522	70000000051	Nazan Duman	05325550051	f
-6523	70000000052	Orhan Erkan	05325550052	f
-6524	70000000053	Berna Fidan	05325550053	f
-6525	70000000054	Kaya Gezer	05325550054	f
-6526	61051679394	Mehmet Koç	05334446526	f
-6527	61051687313	Zeynep Koç	05334446527	f
-6528	61051695232	Mustafa Koç	05334446528	f
-6529	61051703151	Elif Koç	05334446529	f
-6530	61051711070	Ahmet Koç	05334446530	f
-6531	61051718989	Fatma Koç	05334446531	f
-6532	61051726908	Can Koç	05334446532	f
-6533	61051734827	Ece Koç	05334446533	f
-6534	61051742746	Emre Koç	05334446534	f
-6535	61051750665	Selin Koç	05334446535	f
-6536	61051758584	Burak Koç	05334446536	f
-6537	61051766503	Deniz Koç	05334446537	f
-6538	61051774422	Ali Kurt	05334446538	f
-6539	61051782341	Ayşe Kurt	05334446539	f
-6540	61051790260	Mehmet Kurt	05334446540	f
-6541	61051798179	Zeynep Kurt	05334446541	f
-6542	61051806098	Mustafa Kurt	05334446542	f
-6543	61051814017	Elif Kurt	05334446543	f
-6544	61051821936	Ahmet Kurt	05334446544	f
-6545	61051829855	Fatma Kurt	05334446545	f
-6546	61051837774	Can Kurt	05334446546	f
-6547	61051845693	Ece Kurt	05334446547	f
-6548	61051853612	Emre Kurt	05334446548	f
-6549	61051861531	Selin Kurt	05334446549	f
-6550	61051869450	Burak Kurt	05334446550	f
-6551	61051877369	Deniz Kurt	05334446551	f
-6552	61051885288	Ali Yılmaz	05334446552	f
-6553	61051893207	Ayşe Yılmaz	05334446553	f
-6554	61051901126	Mehmet Yılmaz	05334446554	f
-6555	61051909045	Zeynep Yılmaz	05334446555	f
-6556	61051916964	Mustafa Yılmaz	05334446556	f
-6557	61051924883	Elif Yılmaz	05334446557	f
-6558	61051932802	Ahmet Yılmaz	05334446558	f
-6559	61051940721	Fatma Yılmaz	05334446559	f
-6560	61051948640	Can Yılmaz	05334446560	f
-6561	61051956559	Ece Yılmaz	05334446561	f
-6562	61051964478	Emre Yılmaz	05334446562	f
-6563	61051972397	Selin Yılmaz	05334446563	f
-6564	61051980316	Burak Yılmaz	05334446564	f
-6565	61051988235	Deniz Yılmaz	05334446565	f
-6566	61051996154	Ali Kaya	05334446566	f
-6567	61052004073	Ayşe Kaya	05334446567	f
-6568	61052011992	Mehmet Kaya	05334446568	f
-6569	61052019911	Zeynep Kaya	05334446569	f
-6570	61052027830	Mustafa Kaya	05334446570	f
-6571	61052035749	Elif Kaya	05334446571	f
-6572	61052043668	Ahmet Kaya	05334446572	f
-6573	61052051587	Fatma Kaya	05334446573	f
-6574	61052059506	Can Kaya	05334446574	f
-6575	61052067425	Ece Kaya	05334446575	f
-6576	61052075344	Emre Kaya	05334446576	f
-6577	61052083263	Selin Kaya	05334446577	f
-6578	61052091182	Burak Kaya	05334446578	f
-6579	61052099101	Deniz Kaya	05334446579	f
-6580	61052107020	Ali Demir	05334446580	f
-6581	61052114939	Ayşe Demir	05334446581	f
-6582	61052122858	Mehmet Demir	05334446582	f
-6583	61052130777	Zeynep Demir	05334446583	f
-6584	61052138696	Mustafa Demir	05334446584	f
-6585	61052146615	Elif Demir	05334446585	f
-6586	61052154534	Ahmet Demir	05334446586	f
-6587	61052162453	Fatma Demir	05334446587	f
-6588	61052170372	Can Demir	05334446588	f
-6589	61052178291	Ece Demir	05334446589	f
-6590	61052186210	Emre Demir	05334446590	f
-6591	61052194129	Selin Demir	05334446591	f
-6592	61052202048	Burak Demir	05334446592	f
-6593	61052209967	Deniz Demir	05334446593	f
-6594	61052217886	Ali Şahin	05334446594	f
-6595	61052225805	Ayşe Şahin	05334446595	f
-6596	61052233724	Mehmet Şahin	05334446596	f
-6597	61052241643	Zeynep Şahin	05334446597	f
-6598	61052249562	Mustafa Şahin	05334446598	f
-6599	61052257481	Elif Şahin	05334446599	f
-6600	61052265400	Ahmet Şahin	05334446600	f
-6601	61052273319	Fatma Şahin	05334446601	f
-6602	61052281238	Can Şahin	05334446602	f
-6603	61052289157	Ece Şahin	05334446603	f
-6604	61052297076	Emre Şahin	05334446604	f
-6605	61052304995	Selin Şahin	05334446605	f
-6606	61052312914	Burak Şahin	05334446606	f
-6607	61052320833	Deniz Şahin	05334446607	f
-6608	61052328752	Ali Çelik	05334446608	f
-6609	61052336671	Ayşe Çelik	05334446609	f
-6610	61052344590	Mehmet Çelik	05334446610	f
-6611	61052352509	Zeynep Çelik	05334446611	f
-6612	61052360428	Mustafa Çelik	05334446612	f
-6613	61052368347	Elif Çelik	05334446613	f
-6614	61052376266	Ahmet Çelik	05334446614	f
-6615	61052384185	Fatma Çelik	05334446615	f
-6616	61052392104	Can Çelik	05334446616	f
-6617	61052400023	Ece Çelik	05334446617	f
-6618	70000000055	Tülin Hızlı	05325550055	f
-6619	70000000056	Rıza Aktaş	05325550056	f
-6620	70000000057	Melek Bayram	05325550057	f
-6621	70000000058	Cengiz Çınar	05325550058	f
-6622	70000000059	Aylin Duman	05325550059	f
-6623	70000000060	Selim Erkan	05325550060	f
-6624	70000000061	Nazan Fidan	05325550061	f
-6625	70000000062	Orhan Gezer	05325550062	f
-6626	70000000063	Berna Hızlı	05325550063	f
-6627	70000000064	Kaya Aktaş	05325550064	f
-6628	70000000065	Tülin Bayram	05325550065	f
-6629	70000000066	Rıza Çınar	05325550066	f
-6630	70000000067	Melek Duman	05325550067	f
-6631	70000000068	Cengiz Erkan	05325550068	f
-6632	70000000069	Aylin Fidan	05325550069	f
-1	60000099003	kadir onat	05000099003	f
-1590	60000001586	Deniz Kaya	05012559534	f
+2	\\xf6c3ef3fe6b2830fbbd614cebce2c715	Elif Arslan	\\x92947405781d5fbbed6b7ded0053442a	f
+6225	\\x67fb7697a5a3630fcf1cbfe16b8c8ebc	Ece Yılmaz	\\x6e101b8a19877b911a4548e8481b0c49	f
+4	\\x9a8f4336114bc5c9a8aa88269ad2514c	Kara Liste Örneği	\\xf464a5da7abb3014e63d21596c061f89	t
+5	\\xf00cf9530f50bc1645df2ed5a5f7fe76	Kerem Kurt	\\x21d513a2729e6d7b458a9959e6743f51	f
+6226	\\xac051f53b31dc8e2cd02c88b6742ff24	Emre Yılmaz	\\x891792830cec3261f53973598d990673	f
+6009	\\x899dd2dea531c9d5486395944d50491e	Nazan Bayram	\\xb418ae484cf14552304c2f96cbef00e1	f
+6010	\\x155f01b4974f1b429ff58008900120cf	Orhan Çınar	\\x97d36cbc8c16cba540f0b732ee69bcad	f
+6011	\\xf5dc26fa52a0d2d17cd62affa2f3ebe4	Berna Duman	\\xd9b782a21a1a1dca35bbb23750a81356	f
+6012	\\xb265add8d41ccfb34d8f6f1da4fca58f	Kaya Erkan	\\xb8cc98af8c1af4fcbf4a0275dd3ac106	f
+6013	\\xb17ac1b3ade7f2f59cb658457a04f71a	Tülin Fidan	\\xdb9f27f24817fd03159a4ba7066d008f	f
+6227	\\xb1c8d2b94e0b214596349724a237c5ef	Selin Yılmaz	\\x10ca8e6a9ed27046d7b319b4e04e3f38	f
+6228	\\x11dbd2b7101a8b29221504d7c64a06c5	Burak Yılmaz	\\xc9031517e53ed6ec75d0b2ace3725079	f
+6229	\\x31c177da1d3c850cacbc100f08c0928f	Deniz Yılmaz	\\x959869aa6df73e38162d54d8555cf9fb	f
+6230	\\x8745db54564e3e1e0b4fad141af81413	Ali Kaya	\\x82aa8e924f31995f5882d1704f55dc79	f
+6231	\\x1164866aecf1946421604c5009c452dc	Ayşe Kaya	\\x5537f061ad7d5f794d0322396ad31526	f
+6232	\\x6ee60917e0a8e32b8d85a6a95670ea0a	Mehmet Kaya	\\x135ad34df15a954ac0929c5985693c5f	f
+6233	\\x7f90d680997093dd86393d286d838c15	Zeynep Kaya	\\x0b7ca5fb294fe7f2989b3100e304cbe0	f
+6234	\\x61f9a4bfb919743ede6f58287d329d54	Mustafa Kaya	\\xa631dc6b8b236fbf91f1969e5d84b67b	f
+6235	\\x060ddffcc4c06cdf816f44c3218f95ff	Elif Kaya	\\x4faa762e49a275838e97796d93282bb0	f
+6236	\\x512983cb387799439f09f7faaf8171ac	Ahmet Kaya	\\x72fe3af2eacfc0df9f8fbae3032e14b6	f
+6237	\\x8f45aa918c4654070f23f1dd99ca58ff	Fatma Kaya	\\xe87085e41e812ae934ae92fc86266d22	f
+6238	\\x2e5b67d485ce68272daa12873a4722a6	Can Kaya	\\x346fc33f0c7be7654afb579027b41b4b	f
+6239	\\x43fe93586b76520c6d63dcd9be8e5250	Ece Kaya	\\xea21b0d935d1d1900a8b55953e9ad65d	f
+6240	\\x7d03712bc2ca8792de605adbfe7b5640	Emre Kaya	\\x09de67e3cb5db1eceb39c8b3a3014024	f
+6241	\\x5e6e7879d8af6249d20c83f3771ee642	Selin Kaya	\\xec8c1a02e1344362e68df5ebbd899160	f
+6242	\\x45c4643983a88973c0053f67c4d577f7	Burak Kaya	\\xc1794f943246c60f706cda65493161da	f
+6243	\\xfe71d73176a0358e273781a43f98bf7c	Deniz Kaya	\\xafb17c2882bfd693db8f98784c9702e1	f
+29	\\x4536a55f3435460a163f87eabdd9711e	Hasan Bulut	\\xb62795e0d0eb80bcb79ea1163f318ab1	f
+30	\\x48cb518c334adf95883acb3cdc3bc903	Deniz Demir	\\xf697445f7216bb550eb511b790aad75a	f
+6244	\\xf27a7ede0dfc70745d8cf60a24c88274	Ali Demir	\\x5011a16e0efe6ff6a2592d89ee84f137	f
+6245	\\xb96b483d1f6fb400f1efec796c429454	Ayşe Demir	\\xfeb4d0a49d6f7ddeef9f539c03d51fa8	f
+6246	\\x38f375a780759eee8d9014fc20d289f2	Mehmet Demir	\\x044802887d133217618d0cccf1916a02	f
+6247	\\xa78f350ddf94634ecc7d437a1383df93	Zeynep Demir	\\x98c0d2546a2c4be1a5e9e8d2c7197441	f
+6248	\\x015574d5ea1cf201f53615988e6b3919	Mustafa Demir	\\x70d7225aa9f6d6dc1597ad732484a789	f
+6249	\\x6adf91ad7f2da9e5b46ec0f47a20e5bc	Elif Demir	\\xb3716dcf26ae8890271033ee93ca30f2	f
+6033	\\xcf5192bfc9ea4f5dacad1e05f2f80ffe	Tülin Bayram	\\x855079191c551355126b4130bb350103	f
+6034	\\x18af33aa6ac30309885ddcb74d4e3f37	Rıza Çınar	\\x7c0bbc5454ec9c123ff629d014d59c09	f
+6035	\\x84f72a962bf829777b0d59aaf72c8f44	Melek Duman	\\xd9cf7453607fdae0979b72772b2571c7	f
+6036	\\xcd82aeae21cd3357959262f0e9b49e4d	Cengiz Erkan	\\xaf6c8ca8728b5953886b44bfdc96c93e	f
+6037	\\x6a65ec10194b480de2d235fa0fb63694	Aylin Fidan	\\x43cbe01f4f65fb177fa9f5db6d7a9b8c	f
+6250	\\x42760c0b863c3486951b74cf81d6c4ed	Ahmet Demir	\\x204154c23b7e1f6459cb54233d8441e4	f
+6251	\\xc5b928e92faa9fddbd65e2a8646a4895	Fatma Demir	\\xcb795f2800f88e6471f79002ae86d5ad	f
+6252	\\x2a4df00b587f227b02e67524d120e047	Can Demir	\\xdad2a08d0572b029b1f583379d97942c	f
+6253	\\xca510d4428553f1afdb10e6ffb8c31b8	Ece Demir	\\x950189fb5e84ea1bb93e13ea4acc6ea5	f
+6254	\\x6f6a7d1d6cb4b7490562c834a4de7492	Emre Demir	\\x4a0b0bda04a4c496f824a183c1040054	f
+6255	\\x8b5031f23041b1ad6085d95b08c1d6b5	Selin Demir	\\x0d9554fd3466e004206ae1bf81d3fb31	f
+6256	\\x266538028801a646c04e6458a6fbac0c	Burak Demir	\\xd4a57bbf89be8ac3d5f3e746e54c1ff9	f
+6257	\\x6a715edba90f0b3731154ce684dbc643	Deniz Demir	\\x69af788a2f1c9e1f14fc847da5c8f1a9	f
+6258	\\xe2701a07e1a76c4a1bdf960aa09de92f	Ali Şahin	\\xe50cb18902e60e0f683057c3bc9878e6	f
+6259	\\xe97a77c0dbe9f6b3836ed66b065aa74a	Ayşe Şahin	\\xb4e077794a6e57c8b263c18cef420d6a	f
+6260	\\xf79973c6dd7c935a378f711edd03bc35	Mehmet Şahin	\\x296ef63922cb04a2a985e268dc81f5de	f
+53	\\xc5900c5ea4cbdf295d78e26d141aa166	Melis Sarı	\\x40e79ed540ff089c72ec5f697391e3c1	f
+54	\\xc306fc3abf76bb3ee632b5e2de1a8795	Emre Doğan	\\xc229c960e18f7d71c24da658df1103e1	f
+6261	\\x26e160fbf2d6c021046c70f6b7e0e2ff	Zeynep Şahin	\\x9339da55824fe52cc2d157d78a88918f	f
+6262	\\x5450a3c93a202946f4097d75598dcdb2	Mustafa Şahin	\\xe67707be191c24868c6fdeceaa30583b	f
+57	\\xbeccccbeac908e6b2c0f2b4d797aa41b	Yusuf Erdoğan	\\x16750efd0d10614d99a026223d9cb8f9	f
+58	\\x151c8ead197adc4ac071a717b59ed670	Zeynep Tunç	\\x952227e458ea4476de5b2b919bfe83d8	f
+6263	\\xb5b023a4dcbf470799b2bf4b15ad8828	Elif Şahin	\\x1e6ea77dfd0d02d2c52b9842bc4662a9	f
+6264	\\xf07a5f375833a419a8504caaab037c54	Ahmet Şahin	\\xe763772c1d260ce3cabe6a19802ed72c	f
+6265	\\xc92f81f55fdafa4a4563991c52c6dce8	Fatma Şahin	\\xdaf1cae0f500a9190882283d362781cd	f
+6266	\\x29f844060ecf6926b861957244d574a9	Can Şahin	\\x9bd77322bd19c984ed101380b8600430	f
+6267	\\xa65fd24005dc17e57b64bf0a35a4a208	Ece Şahin	\\xa2d60d3b9ee56b0a565e32570a5e1082	f
+6268	\\x3c9fb6d345d59eb292b7242c5e2360b0	Emre Şahin	\\x9f0d0b42d68830c7ecd7ecbe0113916c	f
+6269	\\x223faa114d787e6c669451b50713becb	Selin Şahin	\\x85d0820dc07d8051b78572f720daa6f3	f
+6270	\\xcfa187a2b7734f0659236a0eb78a7f9e	Burak Şahin	\\x4187da9ebf6b155ae05df2a65180bbda	f
+6271	\\x7dea7c59890fddc6667f3a252d45414b	Deniz Şahin	\\x588536fa61cd18beaa664633bd3c12c2	f
+6272	\\x3e366b005644bb723237daf6b6b214a1	Ali Çelik	\\x47c59d4e7b5510e16f82be5a02e7f139	f
+6273	\\x26c04adc1f1ed4c2f1e1cd51aa92e107	Ayşe Çelik	\\x6b445ce778d62485f5c99795c6b9a1dc	f
+6274	\\x5620451a67ff6153208bf45f1a4c617e	Mehmet Çelik	\\x9867a6a369228e4f1d143dc4d66c936b	f
+6275	\\x9ce9c55e983fbe5eed2056e2f73ff6e7	Zeynep Çelik	\\x956880099c5e3f695e65a0466c8364f1	f
+6276	\\x9c0af4d4b0bca83f30d37e85db723c56	Mustafa Çelik	\\x5aed3e33cfae6ff004d23e10e7922ed4	f
+6277	\\xdf828c3aea7d3390f4ac1d1e7dff7900	Elif Çelik	\\xd4b28a682823523df787f3eed1739df6	f
+6278	\\x9f022a1f51e3a2d4c68eae9f0ff13c32	Ahmet Çelik	\\xa2edfaa11384ae0bb0e130f8e0866840	f
+6279	\\xfa5589d91bd93fb28506d6744d92178d	Fatma Çelik	\\xa3046fc88a54d29183b1de724a954964	f
+6280	\\x1739c116c3b929c36168227fdaa732ff	Can Çelik	\\xfe3a2a7194e1c101595376abf3efcb50	f
+6281	\\x9f77a024318c8c47b6b7acec7a03e8a0	Ece Çelik	\\x51b0685a44d1884295cb4a921e533e8b	f
+6282	\\x8b80a9403ed64ed961e17c450ae6acc4	Emre Çelik	\\x0f54af4bd4f5ad73fccf9ee85dfbd5e3	f
+79	\\x8993729d0da5a9714a5902232957d0ee	Serkan Toprak	\\xe7598c7cc4665289f3237a35c4c2198e	f
+6283	\\x968a18dc00a9f6c0c6d1edc96f8a8d28	Selin Çelik	\\x1d6c732a3533d80a3b60bd51e7adc4cc	f
+81	\\x8e61749b9e51d8908ae54e23a3dbb3c6	Mehmet Uçar	\\x5ee08a6b921b15afb3b2bbd82154036a	f
+82	\\xf534bc13d01fcd2d1401fc424e2562fe	Onur Öztürk	\\x40c529e3409a60c8f76d2a8413bd2b81	f
+83	\\xe77b30549a65ddb59bfd401680d34be4	Büşra Aksoy	\\x0f8c16525965d164bb142b003e66ceaa	f
+6284	\\x52b9d4dee93df8b2f8bc997103435b83	Burak Çelik	\\x7c221f0ddc9ac5b866ac5cc0d5e3684c	f
+6285	\\xc0f5bfcc19acea5cfaca2251fbe278ec	Deniz Çelik	\\xf47acda2f1dd6eef4cb156e011e3bb61	f
+6286	\\xc41a5a4e16576492b7b68247b2c4f692	Ali Yıldız	\\x2580441585aaaf140750cfdf8c923bda	f
+6287	\\x386206fda59056f8216ea6589a604372	Ayşe Yıldız	\\xd8ff97e9b460958fa020fcaddbb40d4f	f
+6288	\\x598806ba258e5d4f9e85b495874bf4e3	Mehmet Yıldız	\\x195345040a9628dc0e5eea55c1eda042	f
+6289	\\x9e6e21ae5579639663c9ae5e11f60cad	Zeynep Yıldız	\\x456a30d182cfa8d0c958168df98dfc40	f
+6290	\\xd134a648a6c7257ebac0dbffbcdf8158	Mustafa Yıldız	\\x804552bc4e412e2b15240fe95a2356a0	f
+6291	\\x7c93c9c3c875d1d3c4c1901e1a0b2d40	Elif Yıldız	\\x0714c6939ce44e2ad7e740441fc1f3df	f
+6292	\\xeaa7612edeb6a679cc7d18e6d3bd72fd	Ahmet Yıldız	\\x60af18f2886a410dbaa9204d08566509	f
+6293	\\x1de5ea1a48eb8a737850a376e3bde21e	Fatma Yıldız	\\xd2d156146f194e5d5cb5559fa996f470	f
+6294	\\xf29cf387ad3ecec59fb5d3622548d808	Can Yıldız	\\xa9290d6386f9b432ed37f542e1a259a2	f
+6295	\\xa632a01bd98b37951f23d9134a719db9	Ece Yıldız	\\x2149d41a459d645662a9e868735be823	f
+6296	\\xf4fc21d3fab4dd3e50d62a905021f167	Emre Yıldız	\\x50e2ba8747cc8c7795b6c43e254eed0c	f
+6297	\\xaf9011d09c00bcc94955cb45706e775a	Selin Yıldız	\\x110ba251a557f22f4b31eff40a7a2203	f
+6298	\\xb60b5648eaa6c290f0938de5cbb531a6	Burak Yıldız	\\xf33d9d82efbfbd1d64175e2cb155c94c	f
+6299	\\x25180d74d91fea1a25aeeea7af2fb9d6	Deniz Yıldız	\\x2888b92ae320ac057e90869eb5f3c43c	f
+6300	\\xe2eb52e0531e074bfa56dbda4f07f377	Ali Aydın	\\x431cd204b586935d6f1700b4eb5c7870	f
+6301	\\x10d4b4e3c8854f4a07c3a962f9d104e1	Ayşe Aydın	\\x04f2d4d549d2ca654854e3cd418b2fe0	f
+6302	\\x8ba848cd9646401c10a01e34dc538883	Mehmet Aydın	\\x5e1a6663c9e9328760dc394a571bf740	f
+6303	\\xd22080ccd462f14ed5ab8b4955093e06	Zeynep Aydın	\\x051e8888fb65d48d672ab0706dc12fb8	f
+6304	\\x107beb5ee2234da1a5a4d932efa49fef	Mustafa Aydın	\\x002daafc5e3a716e518782e7f26beee9	f
+6305	\\x33eaed076421b82b1e00db1882ff48dc	Elif Aydın	\\x8b71f16009cddcc35321ffff96c48685	f
+106	\\x272d81d53cf6360ffb761edb098d35d1	İbrahim Koç	\\xeae9a1a715bb85aa5047cb63ed59802f	f
+107	\\x0c76249e323ac5f8911d8befeb00c0c4	Kaan Bozkurt	\\x0204a20e29c83516eaae7467b2d06251	f
+6306	\\x095aa1dd58a3b5ecbacbf896ef0baf84	Ahmet Aydın	\\x9d4f1622d78f88f22b55dae958676a1a	f
+6307	\\x41eaced00381deb77f2cfd87117a110b	Fatma Aydın	\\xfd8b8fdf18951b6a472e8be968a77390	f
+6308	\\x4dcb4a182714e4de8e51ed6186d9709c	Can Aydın	\\x3ba6071b087cb38bac669fc1fe0c96b4	f
+110	\\x839abcba6cadfcc834466a33a9bee1c9	Deniz Çelik	\\xa9a30a90ebf5d420a600cfbd327bfe59	f
+6309	\\xee94aba2a0df059c423eead1a1ae340c	Ece Aydın	\\x0ebd3fe1e18f538b7bec1049fb0d206a	f
+6310	\\xa24582215fae470c34c664c981431e3a	Emre Aydın	\\x4ea5fcc908b86ba6548f73be5a414347	f
+6311	\\x49e7d21d50673bc47eb7994ba3cefb57	Selin Aydın	\\x2d24699510bfc7ecaf546ec8545c3c06	f
+6312	\\x9cf72e92eb7b895e48ac6d77fc3fc48d	Burak Aydın	\\x7080fca5ffcfa76ec0d3f638a7735598	f
+6313	\\x8e75bed9618cae031d9e4dd8f4ad4491	Deniz Aydın	\\x094d36a6cedca8867b20147423f39eae	f
+6314	\\x17040fc19a66a400f0bebd4e229f8dcd	Ali Öztürk	\\xddfae8c696116781d4c6b5a80fba9df5	f
+6315	\\x821db2863c5eec0ab53a48d2fa8e90af	Ayşe Öztürk	\\x707dfc4d73b1173426340e4b6ae6e601	f
+6316	\\xc608eb8efe15668b2c129fc6f049a43a	Mehmet Öztürk	\\x7e1eb98130714999a770eb7a9c3afddc	f
+6317	\\x83d35c6eefa98321dedb349a4f9d665f	Selim Gezer	\\xda64fa1068606f9e49694d14c8dec98b	f
+6318	\\x81a2adabf5274150d6fc40f9b86f69d5	Nazan Hızlı	\\xacb657c8f6f67e38919f38e65122320f	f
+6319	\\xea1d540370f65fe7022431d5265b4cd0	Orhan Aktaş	\\xe815f31e4ebd99591b48431125addee3	f
+6320	\\x6804277baf594a5d707b01018376a29c	Berna Bayram	\\x20d3bf4c927086930b2a2c2acd1c585c	f
+6321	\\x0dbb3718f8025bb5c9adea17c66d7f9b	Kaya Çınar	\\x28e065359676de06942108d8ae515704	f
+134	\\xfd7cafeaf343d1c45f51e5c3045ebd0d	Emre Aslan	\\x91102f527cc091320f7e139a1ea13d41	f
+135	\\xa2ebafeebed0a5e30d203d30f892e5df	Elif Uçar	\\x540cedad02414cb4ea1174f894b66ed7	f
+158	\\xe0b030f18de0555b5c50a166ba48fe66	Mustafa Özer	\\xe37b0625d6dd0acefb133f05ff41216f	f
+159	\\xd325264877f2681165af77d524076e94	Serkan Keskin	\\xe1ab8dc3a9fc653d3231bc16271a7623	f
+162	\\x54f92ac8fdda54620dd3099479e9032a	Onur Özdemir	\\xef02c15cc7bb3bc5e984d7657e4d1cae	f
+163	\\x6fa9417930adcc0df14eab38b073a5f7	Büşra Tekin	\\x5c6cd8793912f20d86edb87a4ce5e101	f
+184	\\xb209535a22374252e6dfc5765b1ef644	Ayşe Aksoy	\\x44e510a4793568aa76a0d81683ee72c9	f
+186	\\xce8417076f1dce8121c44bdecf2ab4a4	İbrahim Özkan	\\x501f4112f1eb3e1c153fb1aafac9a209	f
+187	\\x44d4ae6a5ebca8a4fb49c116b71ea307	Kaan Avcı	\\xe4bc4202c1e28012640afaf54a0ebd2b	f
+188	\\x99cec63c7043f6a9858963045b980331	Pelin Kılıç	\\xee836009a3e35ab495c5a702963ae062	f
+211	\\x6569c792cfb31c03f0b4b42651b287fd	Burak Çelik	\\x50beb4d81e4e5dbff7695807280d7e75	f
+212	\\x3f09f5c1ecac03c4eb2c29928e0c63ba	Emine Özer	\\x29e0c7bad0ad133cb55fbacfcc12bc22	f
+215	\\xa569905ce71254dcd06383bf6487af26	Elif Güler	\\xd675768f287ce570e7a22213ad7c8158	f
+6105	\\x166de7298e54102d42e3b17020d39802	Deniz Çelik	\\x24fb69366bc77b8d8a53d67e481863b6	f
+6106	\\xa647b79b82b3b470c90aa63f54609552	Ali Yıldız	\\x3e0cccc126635570bc5adcae2845358b	f
+6107	\\x376bf6168ba30963fbd18920bf1a0278	Ayşe Yıldız	\\xe29c7ebd9b31dc4cd2d93d2864d86a86	f
+6108	\\xd916829ab85ca6155f21d7df8c475299	Mehmet Yıldız	\\x567673a58cfeb5ab4cd66a59991614f9	f
+6109	\\x9b37be80876a864e12d8d4b8fea7ed23	Zeynep Yıldız	\\x20227701d3132e6ff40adab7447dd589	f
+6110	\\x4aacf5439aa4f8bae328588eeac64f70	Mustafa Yıldız	\\x4972a113e87a78276ec7f28d74d314ec	f
+6111	\\x5399f99a0a80b0ea71133a1af65333aa	Elif Yıldız	\\x0a39981deeea4815b10b24a55b811fa6	f
+6112	\\x9ed16e5d3f23b2868df9d583b7f8fd15	Ahmet Yıldız	\\x14facbd79188d298fb61238203b15a86	f
+6113	\\xfa2b9139110fe9b77ea056fb44d0e42f	Fatma Yıldız	\\xedaf7930b2806562223a04d296ea413b	f
+6114	\\x3c2eb41c40b4c9dfaead3b54b2817ccd	Can Yıldız	\\xb00ea5f1b9846a8d965d3bd1742887d2	f
+6115	\\x6fa7bc8f7d5e92c5908d0e7b6da3b708	Ece Yıldız	\\x443313af4f0813d306845c898915993b	f
+6116	\\x5b90066830dd04203a7660917cb4d266	Emre Yıldız	\\xfaf986fe0cd303548a8448b34b87a6c3	f
+6117	\\x61b36451537e86a6652f7219be5dbb96	Selin Yıldız	\\x4690333aff87ab5846833f6fba6ff88c	f
+6118	\\x5525060f7bb30fb59c7ecca24e12a7f2	Burak Yıldız	\\x8f959413a013595b205dadf3496b65e0	f
+6119	\\xbce8b7de89c59d8e4d3e9056c50bd491	Deniz Yıldız	\\x80b1538d7fac1c982b8e4787c2651e49	f
+6120	\\x3ca0a2298296f5cac2f324f69f14ad8c	Ali Aydın	\\x362324a3111c0c250e1804ab493ac21a	f
+6121	\\x1dba334bdb018463c5a4d3d8fafee86b	Ayşe Aydın	\\xe7ebe0cd8768c95ee213f202808d0d1a	f
+239	\\xfe2c40d6739129211b8c6b446e8e55bb	Serkan Yılmaz	\\xe30a31756b0df133909b3b6079486200	f
+240	\\x6e70cf7e5b3ef8df9e02bc24c646afd1	Selin Kurt	\\x015f9a4b8d5829c7a13d51403549e161	f
+6122	\\x8dcdf5b68fd2c7b8dc447913b3c3f84a	Mehmet Aydın	\\x6bbbf7352def252aabca5d4afb721b39	f
+6123	\\x1ddaecf92aeb0305411d67be382a6e1f	Zeynep Aydın	\\xc88cb2595f4b459871abee311217419f	f
+6124	\\x1b8c476ae166f400e1c8fc03219c8345	Mustafa Aydın	\\x28b5361c3e2291dc0ddbe0ec46aee8c5	f
+6125	\\x2983e7510040ae426ed543f6df9d60b7	Elif Aydın	\\x7e7ad27fd068e3cb599a7c460d91effb	f
+6126	\\x17d65a05c70b5674f6f046f138e4afef	Ahmet Aydın	\\x871fdd444a8470e11043d3177c108b1e	f
+6127	\\xc162b524b85844bae1ef608d12480f13	Fatma Aydın	\\x0e98dea00fa0024630f8a187e3be6880	f
+6128	\\x9de08909fa467a9987d18d1d24aa180f	Can Aydın	\\xf8fe637dea43d0cd3278882e59c6e84a	f
+6129	\\x5bcdd4766da14c9b3616eb765e15aae7	Ece Aydın	\\xc966db6034cbf0ef5f8c4bd6624bd4c3	f
+6130	\\xd24c63cab326c96d6d86b94cce46b7d0	Emre Aydın	\\x3ea7b9c115b014bffa479c7ea72efa1c	f
+6131	\\xf96eaa03b51bac0101ab454652beea45	Selin Aydın	\\x38701f6b98ca4d9456bc4644541cf70b	f
+6132	\\x99aaa5d7fad7d33bd7330e4c79d3b7dc	Burak Aydın	\\x3c5b68a67fd1ea450507c3dd15742316	f
+6133	\\x4ca9402adfd70c52e9b74bcf27c63cdb	Deniz Aydın	\\xee7a66834b8c16a7792bac98fffa096b	f
+6134	\\x6572101fa1906752af6b501b0bf17a5b	Ali Öztürk	\\x5df35aa915145b9684a2d59e46dcbe05	f
+6135	\\x4cde393cd50f66765f477f393f8b9c5d	Ayşe Öztürk	\\x8ceeab78b6aa27ef70b7cd252f5940d1	f
+6136	\\x4162d89f5039b8ab989d16f073ad41d4	Mehmet Öztürk	\\xa66c160ced1b5f12e8b27a9d5f7a793a	f
+6137	\\x566be0440887a5ef8003fb03e4bb2402	Zeynep Öztürk	\\x2a9ff5e6f7652ca95112ada3bef7f409	f
+6138	\\xe04ed5a7271a27b62a745ac6ead88137	Mustafa Öztürk	\\x5ea3b2212380598e18dd85704f0024d0	f
+6139	\\xc23f3c958111decaba346ef6f6ba5e1b	Elif Öztürk	\\xc5a10048d3f350adad30ddd41383217b	f
+6140	\\xb0278d63060107d20b98c6a92f70f3b5	Ahmet Öztürk	\\xfc78014ad058bffc4025de3092c5cb32	f
+6141	\\x91366f68989ef273c19d58e69209c312	Fatma Öztürk	\\x9b1353d5148fac6a9fa365db0f5ac499	f
+6142	\\x7bb506ca18670b6afc9452a89557be71	Can Öztürk	\\xe972a7c18ec4857ea81611f6324ff60f	f
+263	\\xf48b201c24bdc0cb5f4c438aea0fbc66	Murat Özdemir	\\xf35dfea54ee08662c7386da32d952795	f
+264	\\x11c2c45420b0c8b8a9d57e9f7aa2ca52	Ayşe Tekin	\\x1f4f54a91695a49f14e4077165ee87ab	f
+267	\\xd7672285878cc2796769820fec591438	Kaan Ateş	\\xf33b2c69cb3ed45d9c35333f3eb5ea1c	f
+6143	\\x60e03128ef9971d985e476616c223f91	Ece Öztürk	\\xb0276aaeafa69efd398262fa12ff9258	f
+6144	\\x64f8b848ee0525cca18806d8f7494b86	Emre Öztürk	\\x71bd707e913ea8d682a74489457b99d8	f
+6145	\\x0e1165a05d531a188d33999811a6a322	Selin Öztürk	\\x82701de7367d5e82ff7ce707c1001f68	f
+6146	\\x8c069b06b969664168bb35b3c2f8f2b8	Burak Öztürk	\\xf72f43522112e3eea10df082aa5d5a39	f
+6147	\\xcd9465c36c1474a29cc329dd67586e01	Deniz Öztürk	\\x8006476096cf5d3534b2f062e35dab81	f
+6148	\\xa7a146184d54ba37eb452522fb938513	Ali Arslan	\\xd06d9f5b95eb65aa4515a439f567bbc8	f
+6149	\\x8a20ed5c9655af7f29484dffd1f37672	Ayşe Arslan	\\x374b4e0c3361957addbac508ba107b27	f
+6150	\\x6382633262e9edd36c9e60499c6bb462	Mehmet Arslan	\\x7081655fac8753129198dff2b67b6a00	f
+6151	\\x840eeed9f93cc64561db0ee218568ffc	Zeynep Arslan	\\x48fb00ba278f9aceafc5ee9feb1d9008	f
+6152	\\x9d754e7be5f25a509d75426aabc656fb	Mustafa Arslan	\\xc823cebe0faef00189faa7f0943a96eb	f
+6153	\\x05ba5641aac43b0c5e122855fb414bcb	Elif Arslan	\\x4be444122131226c79b87a6ac0e00aeb	f
+6155	\\x44ea2035b15f99da98bbc63b25bb9d2b	Fatma Arslan	\\xfe969ddea36e57c3b130bb702a1e1162	f
+6156	\\x7f9e55d41f0cc6d3b5d45a0165aae578	Can Arslan	\\xa7bc276bb7bdc95d16faa50fd269f9af	f
+6157	\\xc8f2d18b97f56d05b421b9ae7a5c204e	Ece Arslan	\\xba5f1b901c56c8a3fe1dcf288711452d	f
+6158	\\x35940705863b50753363901320b50066	Emre Arslan	\\xaa4a2e77e2ee6e83d5023a3c04860393	f
+6159	\\x42bb0ed52f62315d1aa238fd283aa184	Selin Arslan	\\xbb1e485de048654a8de7c51afb312780	f
+6160	\\xdf0fd346477e985d5a381966cbf70673	Burak Arslan	\\x7d5094dc995ce3302b6bbb4b2edd43eb	f
+6161	\\xa5568771831564a05ad410081872047a	Deniz Arslan	\\x53061dacd7cd17a5b7b9e8e7f21c5b70	f
+6162	\\x76503accd8a0d32edbcdddc6ac73c2be	Ali Doğan	\\x70b9e61932642d9966a09687edfbf134	f
+6163	\\xd72406734ae4b2371c7070ff54f9072b	Ayşe Doğan	\\xfef420270791bb5453d0ae1f661a9d99	f
+289	\\x2ddb7b2419d0b659c83319f5762937d1	Merve Kılıç	\\x19c3ef6c23ed9cb9c25726e3380d8577	f
+291	\\x0c2393de8d18f547bacf59633e48f62a	Burak Yıldırım	\\xdbdeda3dee69be0c1e69779ddcac0563	f
+6164	\\x2dd893baad0f47322ffbb40213e4f2ce	Mehmet Doğan	\\x20c20609541c0ea7597b80507b324095	f
+6165	\\xcbb81a4aae6795e19454a01c3260185c	Zeynep Doğan	\\xf2f0026ee919c0216265c39ad6661106	f
+6166	\\xeed8cbd284eb8d65bc4e6343f5af8f74	Mustafa Doğan	\\x212fcbf22ae1789d8c725554a759edc4	f
+6167	\\x4ec2c5f3f85575eba55d75b4ec1b46df	Elif Doğan	\\x1496c292c67048b17a942c9148624eed	f
+6168	\\x6b65b45a6c00d0bf1c89350cd96abd7a	Ahmet Doğan	\\x7238769f222bf9790faba2dc05e603de	f
+6169	\\xe63edcbffc8662631091c3cc824f98da	Fatma Doğan	\\xe85a66a3575f0247d1f95bad5e06ca48	f
+6170	\\x07cf91fdb5a018e32656a68f1de9b697	Can Doğan	\\xe029ce8136ab0d91a111a2e992473a88	f
+6171	\\x3a7abd3602ffc03cde0fe714776adc98	Ece Doğan	\\x1c00aa841ea69d47fd80c606d6f0b501	f
+6172	\\xe1efbe32d38ecd181cf5e90145679af2	Emre Doğan	\\x667a61ccca174deb73606a7b6e31a44c	f
+6173	\\x6bcd44fb5880b2aa21ecd73a9f11830c	Selin Doğan	\\xa1be07a925a34e0d335c61693e8c95dc	f
+6174	\\xd07111e098a2e43327c41bcf54edd458	Burak Doğan	\\x215dd4b8451ec1d672a7a75f3f710f83	f
+6175	\\xbe833cc5cf9a60d7a2bdad7e2a4d2cb6	Deniz Doğan	\\xb625fc66d87f11135ee0b063d0eae2a2	f
+6176	\\x847537a46c5303297aa4498953673966	Ali Koç	\\xd34f1c4868db4bfa7493190afeb3ac2b	f
+6177	\\x7731534f1741bab94aa53869636391df	Ayşe Koç	\\xb7c3f170b79e7f6f21ee88819fbca0b8	f
+6178	\\x6c6e2e232ea1514a83c1f7903b36278d	Mehmet Koç	\\xd88a7d39e38c588d8fbdd74b79c77e5a	f
+6179	\\x2ca0da6e152fdb043fda1e5c51efd3e1	Zeynep Koç	\\xcb196aee4f16cd277fcfbb98361c8be4	f
+6180	\\x44a1a030540df23f40567c5a951c7980	Mustafa Koç	\\xfe19cbfa4398843af756949825335cd7	f
+6181	\\xdb80fdfc767d1aab026c478172caaa9c	Elif Koç	\\xc0a0eff702245f6ac132f70c4923d3ce	f
+6182	\\x27b37626da9484f4415bf5671c91b1b5	Ahmet Koç	\\x0c859de4594b22e5b1533b5d9a80fd36	f
+6183	\\x0bb9b47bf6108ac3e595e6e3bc5ff3cb	Fatma Koç	\\x3865517c11bc1afbffcca170c9b741f6	f
+316	\\x54d0505a3cc4d6c0dd90d0628c64dcc3	Tolga Kaplan	\\x03f8adb294928531079b39a4753c63d2	f
+317	\\x2e691279e04ff7b06bd4c31bc89405fa	Ebru Aydın	\\x93953333e2c754086f26c7e1d660714f	f
+6184	\\xde3ac66047496b8b0a89c2a3bd7c395e	Can Koç	\\x240fc7e58d328463bdd98a58ef9522cc	f
+6185	\\x0a1c55a8e3b4b660c77b9cc01dcd5e51	Ece Koç	\\xa784b4df3cdf42c492278d6faa4804ec	f
+6186	\\x26bf27c4412e837b9cc5bbe3ec177bb1	Emre Koç	\\x6cda1d4d01ee774cab23e273aefcfff1	f
+6187	\\xfca58c846b9ae9b388fee9d3a58af58c	Selin Koç	\\x0d434c4ab072040042f0499004700080	f
+6188	\\xd5c8303f1cb61730c48ced75bc018164	Burak Koç	\\xf71698f8be2b1006f53bb2bda9da06e4	f
+6189	\\xbed2078efe4cace33d7859452ed3fa28	Deniz Koç	\\xbed7806a75e4e0b6d0e3b2b63169b723	f
+6190	\\xaa1f988ba6920a25bea08db1a491a42a	Ali Kurt	\\x51c95d718da8ebf4e21e3913290870b5	f
+6191	\\x8ce3e2cca37c004ef3321f43bcd8ae1e	Ayşe Kurt	\\x0e7c255483312e64d07241bafe2d9a55	f
+6192	\\xba1ace93ed04cfbce0bf9fc5d5e567c2	Mehmet Kurt	\\xa496da57e3776968ea34be2d690a3f3d	f
+6193	\\xa9d5cb30a9052cb8b3ba12fbed73a69a	Zeynep Kurt	\\xbe4225114e361dcf469ac82812faba11	f
+6194	\\xff85309be221dd1c536b86cc101f7dbe	Mustafa Kurt	\\xdddc767da89afda5eedeb30de588e718	f
+6195	\\xddd6f2e147c6b3973eef24a1b7ff2544	Elif Kurt	\\xa2b65d69862548ae8ac8f7e728bb8a59	f
+6196	\\xc85377c20a9b8e767ed362bd53c46e83	Ahmet Kurt	\\x50387fb18995203a8ad415c3bbe7c141	f
+6197	\\xdec1b44d31a97c2f8d3342908853b2c7	Fatma Kurt	\\x8c5ab398ef3a9ed488f19582f22004e1	f
+6198	\\x48f908881b309e56e278203681cdaa3a	Can Kurt	\\xb7061cf8588998663495b7c311dd6531	f
+6199	\\x2cb174a8b68dcab0b1012e1edf895d73	Ece Kurt	\\x893f267f2a370cac8ee267c71f7cb3e3	f
+6200	\\x644c025c9092a7c56e17a0eaf3569a5a	Emre Kurt	\\x23f8807b91361b9dc58fb830cfd7c8e6	f
+6201	\\x97c7ddeaaae234b5b88f5e7057fb58d0	Selin Kurt	\\x9776bc05f8d4571979b5b3608f9941cd	f
+6202	\\x88dec97733b94e13557e4b258f34a7ef	Burak Kurt	\\xaf344ea0a313205ea71e668a3776cb47	f
+6203	\\xeeef18716d165006ab0416453a7027c7	Deniz Kurt	\\x8b2a2d2289d6eb8f2bd9b70e473a66a6	f
+6204	\\xb2ffd5805ba131594a063ee9d931807f	Ali Yılmaz	\\x30e61f2c1ab5869fa9d8a9d89fc62c57	f
+6205	\\x48a28dcbf2d9092882ebcf9c409387e2	Ayşe Yılmaz	\\x0ef790a9ed2589c8a9e5194ec9bffa5f	f
+6206	\\x36e31b336576601eb0dd30508f8f6d3e	Mehmet Yılmaz	\\x8a15c0cc080589c24d72ec57c2828bb3	f
+6207	\\x02a16cd5d7dc4c547d927b5e50807d10	Zeynep Yılmaz	\\x3ec7ee892187eeaa2aef29964b94f581	f
+6208	\\xdb43a371c80ef9229f3666c0b8e3e864	Mustafa Yılmaz	\\x79265e51df37be7caf49417b7f1fb82a	f
+6209	\\xcb99448b6598f9812c587a6879423c66	Elif Yılmaz	\\xee7c9969dcdecce3459c9901be7b71dc	f
+6210	\\x20eeae9202be1b67569dab04dbd0d784	Ahmet Yılmaz	\\x3eede1ee4802c19df78eb747de121ced	f
+6211	\\xb7a4a588c567e0424441524b372f7fba	Fatma Yılmaz	\\xcb634b3895549efb296046abbc2df6f0	f
+6212	\\x60ede0d8ab867a6d6782c38dd1327457	Can Yılmaz	\\x6e68980466178727f21d12689e3d1faa	f
+6213	\\xeea1703c21707f1dcfa28f948e2c59f2	Ece Yılmaz	\\x06890d9421ef9bb0f93f2acd4ccf79b3	f
+6214	\\x02f3891aa099eec652c7d6993504b908	Emre Yılmaz	\\x6d24b625ae4629ff2c8f5f598b74deba	f
+6215	\\x2a72b95384c5ba6b304b6b8c07faf34f	Selin Yılmaz	\\x631754177da1ea818f84a89a722f6c2a	f
+6216	\\x5a90276325114210f3d1099e749bc0e3	Burak Yılmaz	\\x37f3b50314a7c130836f04f09fe17950	f
+6217	\\xca51d613bf81ece456b5d1c04acb8680	Deniz Yılmaz	\\xc9d20b7093c72510c0e250bdc3538373	f
+6218	\\xcff0c3a740ca92b2b1110107679ec4ef	Ali Kaya	\\x736bc142499766f22e714c0ffe5e0975	f
+341	\\xafd1d84eb1989fc06ec0722a9ebb6967	Fatma Kurt	\\x5df612b463878664853992a6435068bc	f
+6154	\\xf9a1ee7eda110d4ed7b8e0d9e0ef07ea	Ahmet Arslan	\\xc04f830985e05322b4f1435aa041fd85	f
+6219	\\x74f7f5540b280e379cc0f087e1bece2c	Ayşe Kaya	\\x77b700202f0ee3ac0f364d2a1dff60fc	f
+6220	\\x0aa336758f75be5fa90605637f998725	Mehmet Kaya	\\xa530ddcd67254ea913cf29b897431089	f
+6221	\\x3d949a0deea143a0f70490904a1d0fc0	Zeynep Kaya	\\x756b97b1c3db20d68b45085203cddf92	f
+6222	\\x1f461f1792ef83c6956acf6e7efa7341	Mustafa Kaya	\\xcdd8c4723a85bd65e1596f5e167adac0	f
+6223	\\x05f7402bb7320b0f589a6e601f77ff08	Elif Kaya	\\x82ddfe1377abd186a46257a824efc0a2	f
+6224	\\x043c960ed5a87b4f5a9418de84ee6d7c	Ahmet Kaya	\\x0964928f6976deb192da7bcffe13ac6d	f
+368	\\x85bc5700dd10282b01fa8919287e5af8	Can Ateş	\\xc3b6c84abde4c0aade39cbb7eefc5227	f
+369	\\x305bc110910856def5720e42ad48e298	Merve Çetin	\\xf50960952cecb4b9a9e07694c24293e0	f
+394	\\x344da1f988b6e3732ab6f08c92ace5f2	Gizem Tunç	\\x8aeb470f707dccfbf693000643109c97	f
+396	\\x60411b21ccba5405b827446841ac5bbb	Tolga Bozkurt	\\xf5f76eebed02d57491b63a3b6d6cc566	f
+421	\\x077a34e29f21a51f7a918efcd124e744	Fatma Şimşek	\\xfaecfd3fa6ae8581507217d6e9ccbece	f
+422	\\x7f057efd3592f668940871abfcca480d	Ceren Toprak	\\x17961b4c54acad100e2d339300c1eb4d	f
+6322	\\x8589155405eb300ed7f3e03267e178f0	kadir	\\x4aadfd9cd1eed396c245b67d33ee6ac7	f
+473	\\x036cfe2263a72376cce25af213a877e7	Barış Aksoy	\\x39889c2a7867dd1c8c383ee49c8ca89e	f
+474	\\x5eff84ca474b5db9a5488b703a2a72a4	Gizem Kaya	\\x2bf0d8d701b627d88c29e58e565185d6	f
+499	\\x806218f35dad325fc9ef1cbe1348a8ae	Gamze Ünal	\\x173fd1575362a2900411c9804d55d7d4	f
+526	\\x0e4eaead6696e2ee886cbd573c885950	Esra Öztürk	\\x589e43a18b1daf982ca1319a6800fa3e	f
+527	\\x75f8e847e04a0ad8310cb4cf4b2546e2	Sibel Aksoy	\\x69c6e2aa816ec96f91d9c566f43f8147	f
+6323	\\x9c14ecbf7f2227eab2aa21e4ca45350d	mehdi	\\xd097358d32bfed7f64940f3776d52d5a	f
+578	\\xe1de7aeb4fbb9adde1f39b387bdc1ee6	Zeynep Kılıç	\\xdbee01fcc87a9f6f31837ef743e344b0	f
+579	\\x43b904d71931d629f59762397c0051ad	Gamze Acar	\\x8eeb89d89a5960d783c1500294ad658c	f
+604	\\x132afd44383bbf59b53c04d89917d173	Ahmet Kara	\\x9e201254531cb29c9bd58fdd5058d6a3	f
+631	\\x01e293e9e872d78763a7188edb58b021	Derya Sarı	\\xc3578b00dd6e3cad07f47ff3497d814b	f
+656	\\xfc16f783a70a1a90943b77e6e4ae356a	İpek Polat	\\x6b8eb260355fb879a5e00879140eef57	f
+6324	\\x68eb00245211c66e66b51ffe9778baab	Emre Öztürk	\\xfcccd4cb52277a65fb7894ac6d60247c	f
+6325	\\x1022e74ade4d1f9515c1cb27d7ea5674	Selin Öztürk	\\x3895f7aa7cdd7af5aff9b5c748977a66	f
+6326	\\x9f938e81ab451912dd0ad51f08236894	Burak Öztürk	\\x2d0c1856fbffe5d3c8a35f41a4b5b826	f
+6327	\\x4695525c7ed0d022d81633d38b18b260	Deniz Öztürk	\\x7bd6964790ddc3e58bd6064caebccc79	f
+6328	\\x8cfe3f4607b94d607a1ff5ed4421376d	Ali Arslan	\\x8558bb893ec20cd2ef5f3acdfcc0eb40	f
+6329	\\xb7c28f2950434bd40d8c820262b7c898	Ayşe Arslan	\\x40922b6f76ec609ae3192852eb9b811d	f
+6330	\\xe4e870685015a8cbc50fab20453d4e13	Mehmet Arslan	\\x89c2ddcedd4a0daac6baa46cb45889f2	f
+6331	\\xd0378d7aaa0de5910525d3b580329dbd	Zeynep Arslan	\\x62a70cbd378b908cfe3e188c9bc31f36	f
+6332	\\x024bcb54f2b74cfcfaec43e766a0ceb8	Mustafa Arslan	\\x9c7934c5a0c60ac511eef0f73d52fec0	f
+6333	\\x2b0d37af179ce1c5fd410287ea3b0893	Elif Arslan	\\xcc2324d8d73174b56c9ad14e6f597944	f
+6334	\\xab223cf95f5fd9f3e57d441a69533ef2	Ahmet Arslan	\\x6216b06eb9eba0508ee7165cd32b780a	f
+6335	\\x39825bc33edbb3fd7a73ac313b3cf9f6	Fatma Arslan	\\x34954ca5dd7fea60fdf8d7aa04111700	f
+6336	\\x421340bfb6b6a2753b14af6665fef61a	Can Arslan	\\x9f134d0a22f06c04c158730366acc7ac	f
+6337	\\x036f3288a29827c12e19c04cab7f33e2	Ece Arslan	\\xcb341972613f4e46a9950888764acd05	f
+6338	\\x10768931eb59e429b856394fb47aca75	Emre Arslan	\\x4147cfd6d0e683ac84bfceb2e8a35e66	f
+6339	\\x982bdcd1e216d42958393116689fa495	Selin Arslan	\\x924175e569aefde172ce2b9033c96ffe	f
+6340	\\x72466530b3d251a5575cabc89a8953cd	Burak Arslan	\\x40198c566a7a0adef48fc40a588e063d	f
+6341	\\xe77bac9fbb46a128360f2494c55dd7f3	Deniz Arslan	\\xb130a9b5b558cbec81597e73939bc32c	f
+6342	\\x08ffe11aa8df42d0fcd17dafc9cfdbf9	Ali Doğan	\\xa2351c2c7a33efd24ce9c2f930b011fb	f
+6343	\\xd0f6c0e3f5f915499258b2fcb1a68a52	Ayşe Doğan	\\x254292cc78a4763e7e638680af2f3797	f
+6344	\\x6f90fad5c05be16d086230c68feae8f2	Mehmet Doğan	\\x23ed4a99e05534df91644b795229f38c	f
+6345	\\x9b3b2b49c4c1518a8519416b96fb849e	Zeynep Doğan	\\xa685e5aaffb37f52a5d78203270c29f6	f
+6346	\\x26055bceff65fb1a70b5c003f87413e6	Mustafa Doğan	\\x0108217fc934b08e7d52d7212549088c	f
+6347	\\xcd29b4245dad13891008266ef641e99c	Elif Doğan	\\xf313a1c72c469a0408b7bd3cf92cb9f3	f
+6348	\\x4cb92a25d20f4350a651a3dfeca1af9b	Ahmet Doğan	\\x5ce7245786634058f2135a75be14cf8c	f
+6349	\\x45537c63899038c76959621f53b9b678	Fatma Doğan	\\x106889a667866c100cf4d89511f1a10a	f
+683	\\xe943c2fc51c7ac645449b1863ad2ae63	Büşra Tunç	\\x903c242543aa5a9a12e1f1ea57e78805	f
+6350	\\x39b0d22e068e6b9e8c032a6e2c06dc4c	Can Doğan	\\x2cef94e1e03a48db5a8bfdacb11f044b	f
+6351	\\x93739385a8050aeda88848824632542c	Ece Doğan	\\x8aae6252f8756082132cca0d77470c27	f
+6352	\\x0e5cdac70130955f209583948d5c525e	Emre Doğan	\\x2e4e512d4ac4b962f8365aab5512e7d7	f
+6353	\\x3233c7c9c2b471e81e7ab81c35e05548	Selin Doğan	\\x75da2b2a9087229acc00ff30a171d785	f
+6354	\\xc7068f1e79601f3cbcb2b345818a649c	Burak Doğan	\\x3894372f3e45a1efc735f9e7c2e84162	f
+6355	\\x0b410fe629e475e6ca60a1f9fa8b48ca	Deniz Doğan	\\x971945e2893b13068bde62f0ebefa07a	f
+6356	\\x2ce10a78ceaf3fad8153141a4dc3f85f	Ali Koç	\\x1c98024b04dc49246803e55e1dd6c464	f
+6357	\\x3ca5c6643144fb4a52bac237acac245d	Ayşe Koç	\\xa80093678cf4c30a14b4ebc1dbc8e69c	f
+6358	\\x880eb8f35935b9048a147751a60295d5	Mehmet Koç	\\x87a0ea40237c43625a8b92c4d8b62a28	f
+6359	\\x7d583bfd2f97e7335dfd89ff43e0ed73	Zeynep Koç	\\x9ec1157f888b69c9bbbbda6ca30b83ff	f
+6360	\\xc97f25ffd8fb65c7022a9c79a897d7bb	Mustafa Koç	\\x0e326b5954431c578ed244be9003a4bb	f
+6361	\\xad55b547055eeec532eb92ef2deec7e3	Elif Koç	\\x6c54eaf9a5f73a6bba1754073b03f6ce	f
+6362	\\x2635278de9d5bee524081a7ea73d5602	Ahmet Koç	\\xbff1ca04bc36381a3732e678ac2598d0	f
+6363	\\x8ab2ba7a60ef9976f676d3ec7275b001	Fatma Koç	\\xd666a36a56f8ba2c95b5c7746fb59691	f
+6364	\\x4ea2254beaf9ca67e6c9a0b98852fe99	Can Koç	\\x33286ed30ec67929767bac472f826683	f
+6365	\\xbe061fdc25163ebe2233a30372a2ebb2	Ece Koç	\\x4391710a5b3af4b6795f63de861e237a	f
+6366	\\xa3b3c51ee7c94410981a4cbd9c0ae130	Emre Koç	\\xa44094aeba8c9966970266b718f89936	f
+6367	\\x5695e0a45c36ecf894ef78345d095f38	Selin Koç	\\x5f171b2190ee7e29c6df4247b8725fb3	f
+6368	\\x2f1cfe5864bed89676d96bf65cf22e43	Burak Koç	\\xd36b229c1bac034a7a4f34d6f2bfbf96	f
+6369	\\x8c3c3104914a765845c52fa31d70d76f	Deniz Koç	\\x163b360b56018258b9b2f78038767ecd	f
+6370	\\x606d2b8dcbe99b3fe32e347711d2a38e	Ali Kurt	\\xd13de9637388b0f1867dddf5c4d3cd42	f
+6371	\\x7d14765970b8fafa8240ecb3e42c19f5	Ayşe Kurt	\\xab9c1b005d40a737f9b779df0404bbce	f
+6372	\\x3577c0fdf6ced7b54a1db291e4aa6afe	Mehmet Kurt	\\x8bba00c968f8dd2e54cfa6b25565d62b	f
+6373	\\x926bbe708dec2e9f4c8dfa31eb8c3aa6	Zeynep Kurt	\\xbde87e0c2e7134c3e5dea0aee039301d	f
+6374	\\x04d2b11d18fd8fbf2df39338f8336fb7	Mustafa Kurt	\\xe03adf6989a03af6baa4bdcd291494c0	f
+6375	\\x90f915232b5cd2549044a3fd3fce9981	Elif Kurt	\\x5462cda8ea0d651ce8d5800c9364fe5f	f
+6376	\\x783ee06ebca5f153a3aa56bb6a69cc1f	Ahmet Kurt	\\x09d7283525e32c23f03e2cbaf1b2dfe4	f
+6377	\\x9e6f715d374c702a15a69efde3d2ee70	Fatma Kurt	\\x1c16b68d46b07bc4bbec6cb023149a15	f
+6378	\\xaccccb8b1d8ff36aeb1ecbdd2c16d7f8	Can Kurt	\\x4dd3cd6ac11bbe49a9c886f114a07c0f	f
+6379	\\x84039b531b8e40e870ce053516308fe7	Ece Kurt	\\x189be3a0fdb4faaa05502ac5286225e5	f
+6380	\\xc3f957748b18a63f3a8a89aca6ad34bb	Emre Kurt	\\x51397196b9eea943f9c0ee0f3dc77b14	f
+6381	\\xbd67ca9ea75941b4021fdd926ddacd31	Selin Kurt	\\x917c2cc24b66b7d6be8d18c838cd5d6b	f
+6382	\\x84bc7ee11ed53ed5f37341fd7ab08aea	Burak Kurt	\\xd156f8439cd02b10a1c37afad87887df	f
+6383	\\x4071d4faceac720788de10553f4945e4	Deniz Kurt	\\x96df3f4643346f6db55a5356906198f8	f
+6384	\\x37243f8b2b5627a72ba717ca9c5e7492	Ali Yılmaz	\\x845aae1c74b9bd4fdea2d46c8438521b	f
+6385	\\x71f4395178df3408eed9384c8fd89e31	Ayşe Yılmaz	\\xf32aa1015e9be2129c2c65187cc20f38	f
+6386	\\x56f31f1662c2c25c5038ba7c10f131d2	Mehmet Yılmaz	\\xa4f15120d2511709acf07c5a10cc63b5	f
+6387	\\x09961e1f389eb4b51c6bf5084afef8ec	Zeynep Yılmaz	\\x54cbf44b7a5923de8b989d334f39a2dc	f
+6388	\\x0fe018059f4495fee20042f67c16fa09	Mustafa Yılmaz	\\xe9c910a34ca586b8a9a95be8d581fcca	f
+6389	\\x05b10f4d25ac248f04cb3511f2085d9d	Elif Yılmaz	\\xbfb123fe173f5fe06b30ecb7ca3fc920	f
+6390	\\x11542d1b39be5cbba61b69a530274139	Ahmet Yılmaz	\\x7475ac78bb0bddb2872e9dd20487b2dd	f
+6391	\\x8600d6cb8949242f5b96ed95eaf553ba	Fatma Yılmaz	\\x3a3a3f0b7af5793fcac7a108f12b821f	f
+6392	\\xd6295cf2ddd4c808d27c60f81a83c4d1	Can Yılmaz	\\xa087dba057f7ca6fa4789ac6fcca14dd	f
+6393	\\x81517ed2af65e404e88b68eb26b84d46	Ece Yılmaz	\\xcf8abe31d20aa5aa77f26cca17e57689	f
+6394	\\x232d67eba93c46c9d74630943870f18c	Emre Yılmaz	\\xda400bafadd080c2fe29514570afc6d0	f
+6395	\\x00429c5436cad3fd2fa1926630b6bb32	Selin Yılmaz	\\x3e5c6e69bf97b9512046ee4331ff669c	f
+6396	\\x2d9e10c44ffc4d2f0c1908eec846c954	Burak Yılmaz	\\xba13952f06c73f67cb057b22b4323458	f
+6397	\\x1fc2a6bf65d98a98f8b3a41161f14857	Deniz Yılmaz	\\x7985d7fe96ad93a48f5edf591e06640b	f
+6398	\\xcc29d39d4dc9e9055ab976430b80faa5	Ali Kaya	\\x8728c7e0991ed59efa900498ae5a7d0f	f
+6399	\\x3f1a1974951e32fec2494003ac266879	Ayşe Kaya	\\x08803b5eb9079f7fa370656ba90db1bb	f
+6400	\\xeed79aafa254e30d1f22792622d51f2d	Mehmet Kaya	\\x4f396e06fb0c88b760e6935994a1dfd8	f
+6401	\\x7dd4692d05f0d8f2fd8209123c070658	Zeynep Kaya	\\xca56060be03ecbda5f77e16fc7a58232	f
+6402	\\x4bea395876e9e71273a88e79257faab7	Mustafa Kaya	\\xab613b3434475d2d7b806906e055a6c0	f
+6403	\\x607c4a07a0640066924117d3636bf368	Elif Kaya	\\x05a3ac7231600ea9324a28afb2fbe685	f
+6404	\\x4988b93be32c760fd5178cfb67a38739	Ahmet Kaya	\\xea957269fe71b43c8c6edf8ee0600236	f
+6405	\\x58b93052a3c493772404390a65048288	Fatma Kaya	\\x9718bb3455385724d5e706fc97728fa1	f
+6406	\\xe0a5314c477b3d6e040bafa7e272a60d	Can Kaya	\\x3734e9f80bd91cb46ccf0f80fbdd70f4	f
+6407	\\xb15b2fa0859d29b54cb2a2b7ac128c1f	Ece Kaya	\\x367539144bd39fbebe2dcd0e2c0e1605	f
+6408	\\x48e7a8208116121833566947da74016d	Emre Kaya	\\xec492142f04c18dfb99b1ed16307ce4f	f
+6409	\\x229443f161df3a14e84af604bbb7537c	Selin Kaya	\\xc5e98a68f47c02e82d5209f003ce25ca	f
+6410	\\x5fb878737d0bedd877b8600cde6840c4	Burak Kaya	\\x9c71a1580558cf0d4324356c5c2f7c7b	f
+6411	\\x31e3811152dd56f87df34d0d1e699df0	Deniz Kaya	\\x87060347222f0be2225f894417514a4d	f
+6412	\\x1eda5ff097e0fa0e01b45321a006d306	Ali Demir	\\x4701878d83a741f103dfc9220e0ed15e	f
+6413	\\x23cd1774d714d04d2504cb76f7b4d84c	Ayşe Demir	\\x4ce56db3b9b752cb3a8682c63c08cc08	f
+6414	\\xe5f5e2f81df9cad3927a1d4c6cf319d5	Mehmet Demir	\\xdd9dfcbeba26f1715d64c9e7f08b723c	f
+6415	\\xef894e0eb2452471b19546221f498bf4	Tülin Duman	\\x71aa351269bad9927b35e70d1f61e34f	f
+6416	\\x913c8131fdbdd2df6398f305cb9e2faf	Rıza Erkan	\\x672b8e4e64d058ec3a02f6d53209e3db	f
+6417	\\x3ffe125b3e33df5e50193478b4baec22	Melek Fidan	\\x61b767c422c3fedb774f66bfd0b20746	f
+6418	\\x905bb66a42b601da5626babdf5592c93	Cengiz Gezer	\\x4c705ae1a90e861133da08904ea6cf3a	f
+6419	\\x84d40368d6c16d96027e328664f05786	Aylin Hızlı	\\xe77af5ace0504c4c0c52bb1a2115510a	f
+6420	\\x82c195f08df9305608c671b847806193	Selim Aktaş	\\x325ceb9dd23b4966c83316a7994af6ff	f
+6421	\\xf4202a63a54c2588d61d9e6f4e1941c4	Nazan Bayram	\\x5d0a5c24a5c8f79058128d32d1efe177	f
+6422	\\xc081b36c0daf5f316041c7eae4e9a700	Orhan Çınar	\\xb919f4e7da02a586fd53b5031f8b7499	f
+6423	\\xc254df8a1bcfd287997a52181285bfbb	Berna Duman	\\xf17ee5ac48883682201ded0813742ba0	f
+6424	\\xfcbfec9fed97bb882fda063cf0286a7e	Kaya Erkan	\\xd8b511be00abc006df46b3de028a1488	f
+6425	\\x08a69cc6d362749392622e9a8adb847e	Deniz Demir	\\x8770a1693616d95ff869c7d2b4fe81cf	f
+6426	\\xd590eb77c2407630ad2461d17261768d	Ali Şahin	\\x5227208f3f3084b24434c9f1db3853ec	f
+6427	\\xe966b075e94d2e96148ba2d607546b2a	Ayşe Şahin	\\x141fef324d168e06ec58300bc6fdd443	f
+6428	\\x5f1eb7566ec96aaeffb1728829a39e65	Mehmet Şahin	\\x30e96b2178b90171adc7b8677d20ddd4	f
+6429	\\x54f5514676283ce3d6035629d6bbfa94	Zeynep Şahin	\\xa5d3498698ee1a04e7d9c3abcc622063	f
+6430	\\xf990fd660d5bf682ba1b99f5568201d8	Mustafa Şahin	\\x32c9a7114f8ef103d0e577dd46e550a5	f
+6431	\\xf85f5be234f35f7e4736a69b6c7c3ce0	Elif Şahin	\\x046a993152e8e439944d921210ab66d6	f
+6432	\\x7385693d01b358183677a12607d2c5e5	Ahmet Şahin	\\x94be3edd0f148f49d7ea0fb094de0072	f
+6433	\\xbd26d525116913d7673459551112b384	Fatma Şahin	\\x63f01413e4f29b39e1baa1b13fa6d950	f
+6434	\\x73e74e21d343e2561fed5110e43c6441	Can Şahin	\\x62575e06baff96430401dd7a9f7a46d5	f
+6435	\\xaa716d47a698dff1e5118328575274e4	Ece Şahin	\\x6b25a7d95c2b2750af67db306102521a	f
+6436	\\x9ddc92cac641f14a670719d89ce765b1	Emre Şahin	\\x2ed9406953d6319306aa4a036fd5d860	f
+6437	\\x3a0e87689f070c261694899e0296b1b1	Selin Şahin	\\x9b58e76746757a999a76f6e72a1eb6f0	f
+6438	\\x1aa907d1fb99e3e4d8c0d39d3d26877b	Burak Şahin	\\xa5b8e83b98d92b2ab080b831709a07fc	f
+6439	\\x126d8eed6beaa88e24d01224157b5bb1	Deniz Şahin	\\x0a930f3617311a5ad123845bf654cae5	f
+6440	\\x35646029e9d8ebffd76dbb9a505dfa88	Ali Çelik	\\x784d3d20a9060492780e44be42ef9f2b	f
+6441	\\x4514653777bc0eb4d1ece309bb43d69a	Ayşe Çelik	\\xa2bd9a4bb396e0afd26d76b86edc9fcc	f
+6442	\\x2f144cb61168c26058b531af3583525e	Mehmet Çelik	\\xe926161995a122b6c41bdd578c5c5cde	f
+6443	\\xa12d514334e05a88f83d76167129f8d1	Zeynep Çelik	\\x0c1f5d7e2e43f9e2e927f7862a189955	f
+6444	\\x2345792ad33f09de8f20b71a634c9095	Mustafa Çelik	\\x910f9a03368cf355f1e8838333543f6a	f
+6445	\\x3dabf0d5513f91394d11b85b73d78f1e	Elif Çelik	\\x6e223c256f527420034076e9e6af415b	f
+6446	\\x04e13138a5a855b990c5d55714ee5e83	Ahmet Çelik	\\x8434b9b6b5318c42edd943a72cbefdf8	f
+6447	\\xf8c97c75968afc54ce405851ed46e7ee	Fatma Çelik	\\x9392d0444fa68b6b29e0bfa2f036def6	f
+6448	\\x1d3f655f4a56090c396eb0679ae67f2d	Can Çelik	\\x4d46965b6c86b2b6d3f1624d864d1371	f
+6449	\\x8d54c1ca75834808990f78d6550657f4	Ece Çelik	\\x3cc0f1ffe2f7a1c468bb872a0b4e19d4	f
+6450	\\xe2b49f7ee523f4cbd7689052ab14876d	Emre Çelik	\\xbcce4e6ebeee0c924d512f75f8802eb0	f
+6451	\\xcae9fb1af92c4aba83d353f58d2f5bd1	Selin Çelik	\\xd5ea7a8fb887cf322ba1cc692608d071	f
+6452	\\x4bf7fd63382900ae51dbd432654fce8f	Burak Çelik	\\xefb7eff12094b6d30f479801320f7db2	f
+6453	\\x855261b38441d256daf0f9c4ce58ca55	Deniz Çelik	\\xc9529059fbac4ef49ea48e506fa10d68	f
+6454	\\xa502c2434c193687d81662c2ccdb1d6b	Ali Yıldız	\\x97d166aa05f7e6fdcc5f8c4c475c1372	f
+6455	\\xb2ae9eedfbd1287b456236782e7de0a8	Ayşe Yıldız	\\x27880e7bbe2646445f26c162837215c7	f
+6456	\\xca84f2de940b96925c5cdfb16160da99	Mehmet Yıldız	\\x044a72fa61e4847be60eba6a7d58bed6	f
+6457	\\x9dfcc80ed4bf034ec71b4f96c6034224	Zeynep Yıldız	\\xe804cd009fbf06490ca645f0af994422	f
+6458	\\x11f5f8870d42e0eace34cdbc79baaa08	Mustafa Yıldız	\\xcbf62f113a40a869e72db1efe65bad7a	f
+6459	\\xb726025454c18334122eedcbb4b19d68	Elif Yıldız	\\xd5bc24d7666817653e0f1b70629db899	f
+6460	\\x5e1c8d37a385be3fc1e783cf35895720	Ahmet Yıldız	\\x09c7d123e2346fe52fa3062def09a67a	f
+6461	\\x4d80a20d0591da583a43bface262a3ce	Fatma Yıldız	\\x3609dc987ee37afeb0f3a425a13f4fc2	f
+6462	\\xb29c9b165dc0d6e9da8a1240d5328fdf	Can Yıldız	\\x43a55232b7b4b561d1be2a17833da2f9	f
+6463	\\xeaa11826b3294eeef924e503ba093acd	Ece Yıldız	\\xace0a933c195de299d221c6e6171d3c3	f
+6464	\\x1cd6cf7e3f08d6036ac28014cfedec02	Emre Yıldız	\\xf1d4047aa59e676e7e7625eedf223116	f
+6465	\\x1806ed1eab645535b30d4d1a3edc5869	Selin Yıldız	\\xa7a4679b49e4a9278504a482910389df	f
+6466	\\x49ccb06a78890a9c0e4498f161158ee4	Burak Yıldız	\\x1551297e93a0e7bb8d22676b0cf3a695	f
+6467	\\x8064a9a3d930d92c105e8ddf91a281b3	Deniz Yıldız	\\x437c944d7e552a0de7856553138c36e0	f
+6468	\\x2ca24963fbc9130e71d05fe605dfd41d	Ali Aydın	\\x2943e7f9aeace6097631ac1b8bfa978b	f
+6469	\\xf5db8b79cdddc901859aeda0cf3f2b2c	Ayşe Aydın	\\x72dea3bbf231af2764ecdc7dbf634510	f
+6470	\\xe3ba2ce5aaf8e75a758f697ae3a1c8fc	Mehmet Aydın	\\x104cd6b613724001e93d7b2b86a6d41a	f
+6471	\\x1a7a3ed618e96d0b917c288d2849da89	Zeynep Aydın	\\x594bc0835d066b7cef43bf3e67e42c9c	f
+6472	\\xe26f4339b6f532dfc4ce5c1b0a9e6627	Mustafa Aydın	\\x428e8039b91ae167cc21ec869c55b783	f
+6473	\\x4b296a2c670fa78edb3ddcd75bd35bed	Elif Aydın	\\xcd1c552885e2101e103537c01f4b5eb2	f
+6474	\\x1003ac05311d77d4fdafd8af1a7bdaa1	Ahmet Aydın	\\x9ddf4d5f87f0f8ff0fa00c5a0f505944	f
+6475	\\x94dd525b6bac0155e11006ff21838d79	Fatma Aydın	\\x6f604d02ac2c0f16d029fd103b4caf94	f
+6476	\\x468c3620ff671ab65c92af96496ebc7f	Can Aydın	\\x3b12928c324e75ed43248ec35f27f0d0	f
+6477	\\xc91e487a5ad82afc130aa69ce58c4c8e	Ece Aydın	\\x8033af8a258e53a24c5fee229f92c398	f
+6478	\\x042e454f6bd9acad5273b508d4a8dcf2	Emre Aydın	\\x1297dc6eba19e592ac49548e5f87e748	f
+6479	\\x716fc7be93bed9b1b20cd259eb8d1403	Selin Aydın	\\xd30d89c21f9fd18ba7b83871e95b4a81	f
+6480	\\xd34bb0d5d1152111d565d3d76f6ed167	Burak Aydın	\\x58ea4bd47189358611a4a76836595f7c	f
+6481	\\xd04ac6ab6712bab7a2ebbc8cc4583ce1	Deniz Aydın	\\x346719b6074aa1a7d72143d471fd488e	f
+6482	\\xb6f7f8c4f0a70db38ee7e42fb51a08ad	Ali Öztürk	\\xbb389ded2c0374522fd1e0254e2139b6	f
+6483	\\x38dce760860e5939c9bd089d76863634	Ayşe Öztürk	\\x01f71c1151b0f8d090c6d402064abe25	f
+6484	\\xc1da6ac67043c46a0fb87d3369a66f5e	Mehmet Öztürk	\\xc4353ab72b0ad7c441087cf654cead68	f
+6485	\\x248097b5c584221f606f6121dedc1110	Zeynep Öztürk	\\xc87b2524c023adfe065cf0db241ee25a	f
+6486	\\xe9651a122798f904b889ab6a2c9c6aa1	Mustafa Öztürk	\\x70a7e5ae8de5c86b8bac19224488da40	f
+6487	\\x1519d30f0058b4b445fbbb47c558d65c	Elif Öztürk	\\x0d349551035edfc686b656b055a8517d	f
+6488	\\x0941ff8b39a8c2771d9bd158b311908b	Ahmet Öztürk	\\x570cbadf41b1db94041fd444b83f6b19	f
+6489	\\x9525bb407d9b58c3bd9e0f7677035eef	Fatma Öztürk	\\x0870da34f40ca3b5d64937cc5a5241ba	f
+6490	\\x7cb3c9a540d9daf8c6243a725f0a3a51	Can Öztürk	\\x2d9cdcff6563d551c239531d2aba27c7	f
+6491	\\x40097bb0d9384d32cdc0e7059930e410	Ece Öztürk	\\x9b89935f937b2b911e260ca78b9aa3e8	f
+6492	\\x9ce2e236a2c30fad1466218df898c0fa	Emre Öztürk	\\x39c5c734a16ef6ce44de2818edfb36e7	f
+6493	\\xdc31943ca37c153c04230da2196a55ae	Selin Öztürk	\\xe48a10a25f5810fb9cbda0a620c05010	f
+6494	\\x25fcd04860d4c904d08a2003b2788e23	Burak Öztürk	\\x4d0c341e8f9496839489f518ab9e0f12	f
+6495	\\x2120925fabd779d85c1da9702be6a9f0	Deniz Öztürk	\\x6811b2177d0bd2fd630b89a1b3f80ec0	f
+6496	\\x348b589876c50360b9f55a7d9f7caa5d	Ali Arslan	\\xcc5d96ed2eb3b63eb2df602a0096c3b4	f
+6497	\\x4c58ecbb7d94098b71b50c177add24ae	Ayşe Arslan	\\x19f80b198a59e0a9febd0902b9091366	f
+6498	\\xf240390690a87001b4e0bea7e7f13781	Mehmet Arslan	\\x372c4302da696fd115f62be5845eab2c	f
+6499	\\x70e6f28c41867191e366fc9f8c7529a4	Zeynep Arslan	\\x5084c671ff911e09ab12a8c5c83aea0e	f
+6500	\\xc74f54ef6f6338796c1212fb9b475ed6	Mustafa Arslan	\\x06f1aa0d28cd98be3cec11e4cb41a15d	f
+6501	\\x22857276f55d2e86fc9f447863d4e7c4	Elif Arslan	\\xa2eb2ea351ae16b0b1f8d8f9a5decc5b	f
+6503	\\x9d0f4588082031894230e705c6b03ea4	Fatma Arslan	\\x104e90553fda060e20961edeed22eb7d	f
+6504	\\x93beac38e1a5d0c5309b8030d6ffa4b4	Can Arslan	\\xe1cf6ec59ff3e386a5d6bd827d4ad235	f
+6505	\\xf79c1eaafd6e6bc87a197fe0a2a80cc5	Ece Arslan	\\x8fa18b9a740586428642c65ca6f3fc4e	f
+6506	\\x12a4534c36753d273b14986179e8cab2	Emre Arslan	\\x6820b15bb65b00efa28635042a735138	f
+6507	\\x295f3617a581554140ad24d37bed7ad3	Selin Arslan	\\xbd3a134f4242099800739aa65e1e3b87	f
+6508	\\xad7657b40f1729a9ace4b6995d39f487	Burak Arslan	\\x86c6a02044d6541647e3e49b77e87be1	f
+6509	\\xd481f4928044cb02d52bd150f6bc0985	Deniz Arslan	\\xb875659c93861edbe18d13d04f6cc977	f
+6510	\\x399dd53f78195b43a513b3563c349cdc	Ali Doğan	\\x425f8bd7decd9efea75a61144af521ca	f
+6511	\\xe89328860c2c3785da43d6cfcb72f7ce	Ayşe Doğan	\\x3baf5c8542ef9c27034fbe1e8a286ca8	f
+6512	\\x6d983c4a9ce870329de0ead9c0f3dd1c	Mehmet Doğan	\\x6093342301722565a0883e7f1ed2c88f	f
+6513	\\xd1ca6cbe206d8fd21560fda9529a68ab	Zeynep Doğan	\\x33520ffe890590ee611b303ee6165e52	f
+6514	\\x0d8d7d2d4ef77fde23a4f26a6cd398ee	Mustafa Doğan	\\x4d7e5c66dc52ec55281ef47580ad3f70	f
+6515	\\xc6ccd7f0c82518752c2d8593c0f6116f	Elif Doğan	\\x4fe1230050d598cbaf6978e2f4d508db	f
+6516	\\xfc86247979c25ffbdf14b0374cc6833c	Tülin Fidan	\\x3356316a3b23ed8527de8267f508bd84	f
+6517	\\x7091b48f4572ad5cd627325dca13c5d2	Rıza Gezer	\\x69a1533d0df2519b903ee9be799d171a	f
+6518	\\x4ce2c1a1525740b7f8bd2b8c0925d325	Melek Hızlı	\\xdadd891cd79a4b4ba6b9bc992ab9de6d	f
+6519	\\x436a72377624dabf3ffc4a30cc8f5c06	Cengiz Aktaş	\\xa9de0cde9b75053b9e3897b4ab84be69	f
+6520	\\x589452bfdf4ad6ac6ae3bacdb013fda5	Aylin Bayram	\\x0a773f64bc7564a93d675dfabcb6a751	f
+6521	\\x26aa04c142e48c7646cbf47df0d227d5	Selim Çınar	\\x02b18fd6bcb4b44e336487550892c5be	f
+6522	\\x900fb2a2392edc2a7390ad2a8eb2bae7	Nazan Duman	\\x31a633fba0a411926600a5dd4b26a5b6	f
+6523	\\xf0ba2cd1c3bd2c3700d4edf08204945a	Orhan Erkan	\\xe0b9256a3036bc4927c06a7766d6fadb	f
+6524	\\xfe2155e956ceb67edf548cf530dcc408	Berna Fidan	\\xfc856944e0cf521ae26fb479e0d53969	f
+6525	\\xd53f94d8e9a2bb66df12f50b703314a7	Kaya Gezer	\\xceea7fc630911a481d612cb071568120	f
+6526	\\xb3c0d258b9fedbd02728262797d0f689	Mehmet Koç	\\xc6226dfe1f8533a06f04798014fb9394	f
+6527	\\x2f767716822f141a26010c480657ed4f	Zeynep Koç	\\xda41f00cd6b5e546f1087682e9f0a362	f
+6528	\\x84781a5acfcd7597a20ca42ddf7b17a0	Mustafa Koç	\\x25c7dbcc4848f88544c7015aebcfd71d	f
+6529	\\xee26cb100501d89c338ea2f38f6cecdb	Elif Koç	\\x8b9d2e36cd4aa9f6ca506fd7466c1407	f
+6530	\\xe316f93f7a328e924aa1bd1d416fc4d4	Ahmet Koç	\\x95ad1bcd651b9a8be2bacae2dd97e9b8	f
+6531	\\x7878ab0ab2017006d7996505e0cb8086	Fatma Koç	\\xeb07048383520ccac4edf3f9580d7304	f
+6532	\\x1e19eaad50ac5b7e2afd570e7ee2673f	Can Koç	\\x592a5676516f33a8245cd60b70be9d62	f
+6533	\\xf846d6b33233fc66bb42fae489b1e836	Ece Koç	\\x4831786231636007c67cacdb49ec1839	f
+6534	\\x54ccca7d17d4c15267c0cc44af2730e6	Emre Koç	\\xfdb4027cd973c36ca4ddb00b04757752	f
+6535	\\x328fe4b1e68259299931af22d178c4a9	Selin Koç	\\x6881a82398eb8b9d3ced925273b7a5f5	f
+6536	\\xd2ccfc174931d6021b4f2e192bfb1938	Burak Koç	\\xc878bf8b249813adc4fd314ce993b7ea	f
+6537	\\x9cf1eb6280d39c941c631696eb732441	Deniz Koç	\\x633da0e8bf5a9c68b2bc37e1e9b26628	f
+6538	\\x204a97d004378967fb8d782330491f9f	Ali Kurt	\\xdd7c9e72aa4171327ae95a1e3282ab5f	f
+6539	\\x89859c0c6770f980f6f437402d6f9ddd	Ayşe Kurt	\\xed217025d7661c33383a5a9014a3b7a5	f
+6540	\\xa54ab8509a960066a257bfbc3b514b52	Mehmet Kurt	\\x54f097c8540b3a4e8bd3f184ff370e8a	f
+6541	\\x0381769c271fdd4c108c7f94257d6e08	Zeynep Kurt	\\x1e71597d44a97abc25bb1d51fafd1fc6	f
+6542	\\x09f88d72bcbe183132ac74d3df8af6cb	Mustafa Kurt	\\x9a6f6851417fff8a91fd629e5d541403	f
+6543	\\xf4d84d85ffc14c9527b2cc32ac13afde	Elif Kurt	\\x6d07cb9dfd32270806c0805a2c63f908	f
+6544	\\x052d67553dc492b2e55225cc46e429f1	Ahmet Kurt	\\xfb80c01d13e558a447a830c556fbe404	f
+6545	\\x01dc2eeb26882252ac26486c097febc6	Fatma Kurt	\\xa6a32abe4a36cecca121c03319aa8732	f
+6546	\\x97219ddd8f5b8969435b2bd255d94051	Can Kurt	\\xc5faa8371a4106bda7021491ad15fe15	f
+6547	\\x75ed2ac7478674e0e2696a4e7a9b0809	Ece Kurt	\\x9c3310d1824adffa2fb7a88c8677d9cf	f
+6548	\\xf46aab7a0886a4057dd0951fb82378ce	Emre Kurt	\\x75fb7ab172f36f818c738c6275c71dfb	f
+6549	\\x695ffa28cc48bd67031b3dd9cc09118b	Selin Kurt	\\x87c9227ac03fb834c76e180049c6fccc	f
+6550	\\x5e076c1309b547a8c08f616af2d6bb3f	Burak Kurt	\\x4d0f38b3578a0c7e5b3f27d2278ff829	f
+6551	\\x24b3b8fa2f8658c1938fbebfb8b1d520	Deniz Kurt	\\x25f3feb8f26235e8f4302b80966ec60f	f
+6552	\\xb288d68888b7bc83d167388a1d9534c6	Ali Yılmaz	\\x3f7b073626681d9c4e1d6282921fb305	f
+6553	\\xeb86b8c8aa985c209f47149f42d06fec	Ayşe Yılmaz	\\x1412f5761fffc31d571fe1e94370c22c	f
+6554	\\x4f747183c250ea24972e7a8727fdbcf8	Mehmet Yılmaz	\\x8d0ac283258e7fe8506f291de92ad8df	f
+6555	\\x7b1e5214f2dee8ce202db3625d5ba6d3	Zeynep Yılmaz	\\x2c87df9247cffe657d2b89395ff1b6a3	f
+6556	\\xe0f7502fc173bca5f6024ffc0c4b9b63	Mustafa Yılmaz	\\x8cd993b008eff52eb39aa4a63c500962	f
+6557	\\x7ee6db88e3871b45217dacb55c151625	Elif Yılmaz	\\x184b77f076d5d4a2f363c9626f13a704	f
+6558	\\x1364249803cc7becbc10ddfaf18bf5dc	Ahmet Yılmaz	\\x16581c3e73044569ef471105322f86e2	f
+6559	\\xb563193926c8dac4d7251d7780e2745e	Fatma Yılmaz	\\x351d2599b09f1fbee2ad5a0dad6343e3	f
+6560	\\x1c97ea96a2498ed2b262ea3e014fad59	Can Yılmaz	\\x5e94a239bf3b776624d9f1e45a3f950c	f
+6561	\\x3183f409afa50004ba1d82790e73bd09	Ece Yılmaz	\\x66157df80acc5a479bd022bc21563214	f
+6562	\\xc5c0522fc08dedb01acd22f74f33271e	Emre Yılmaz	\\x975a9a303e7823fb98133ef35ee44334	f
+6563	\\x1690d439dde12760d6cdae231f8232ef	Selin Yılmaz	\\xaf968e1c25bbe7dad5fd05e644cc6a15	f
+6564	\\x71f2f2dc117d1825b4b4c1e165f7ffc4	Burak Yılmaz	\\x14a62f96c7155c63ab53283c8990a17d	f
+6565	\\x2c3223033e38d5ab0de8b73c184ee46a	Deniz Yılmaz	\\x21b3b164cbe421211e0f3ed48f01456f	f
+6566	\\xacc18a63ccf4fbf298f59d2a6ee69fed	Ali Kaya	\\xdc8646e78480d6262be2ac0b3af875e8	f
+6567	\\x3f1edf56c96b747b13d69c21c6479aaf	Ayşe Kaya	\\xd5eb3e8956027a0cc8dcc0f16e9ba59a	f
+6568	\\x48325272707a73c4d25d0b16c5a7717b	Mehmet Kaya	\\x645571b6a8e70ac9bdabe31d6346f808	f
+6569	\\xe70dfee50e2fc66bd7f797ccb19f37f5	Zeynep Kaya	\\xba9f6bd03320ec785ff00b8f6362a680	f
+6570	\\x3d98ecd012b0cd4f09a8a68d2a434e97	Mustafa Kaya	\\xb0679976e57a7a84d22c6d72ac081d60	f
+6571	\\xe232ebaa17a6c77576328009d1d571fe	Elif Kaya	\\x39a8abe7970ade0e10ebbe23c4f18bcf	f
+6572	\\xdfccfd95969e62c2b38b0b9302570a20	Ahmet Kaya	\\x6e4932a770ec876445c63ca47af27ac2	f
+6573	\\x5e98707dba9ca70b2185ff278a21c469	Fatma Kaya	\\xceeb19062fbf5f01a9fd45fdcea67fa6	f
+6574	\\xf9981dc7a36f42a624465880f82e6238	Can Kaya	\\x330f3ed3bb787a438b4b7536249779ef	f
+6575	\\xccc96cc202bf62bfb5b61700802be7e3	Ece Kaya	\\xb91cbe6688bc54c55d3d59c4c65b746b	f
+6576	\\x34ac2eefa2b5f0711fd0b339b58561c5	Emre Kaya	\\xd573c4ae2d4ec32f432a032d185b2d72	f
+6577	\\xf87a680146ddd4a7c2193167c88be34b	Selin Kaya	\\xebae8ef6f551284727396f4bce591dba	f
+6578	\\xbdd291f467882e8d3f0871e202527428	Burak Kaya	\\x6226af0ed074cd9fecb20d0a66ec1778	f
+6579	\\x923fc4a28d1e2f5929702a5aa6c4303a	Deniz Kaya	\\xf484aa9909b6870a44d51f8476309496	f
+6580	\\xcc42ae78f5393327e62b604b6ebc645d	Ali Demir	\\x8f5850fb2a40d18731f5f49bbf378560	f
+6581	\\x03953b27db769a055714c2f8c0fa179a	Ayşe Demir	\\xc904bdebff8304b453699817411ca627	f
+6582	\\x0bd77ad786717efab1a10406dd38e495	Mehmet Demir	\\x9ef2af47db700413007912e2b1c6a0f2	f
+6583	\\x62a9f5d208a686e3132c3fcfd7acc0c1	Zeynep Demir	\\xa964832689de3958d49d67acc8411638	f
+6584	\\x79ea07d66770d2c409c051fb2dd508a9	Mustafa Demir	\\x6873b3d4ae656b717d987f80e7f73201	f
+6585	\\x95d17c850cae9f0eeb34e07407f526eb	Elif Demir	\\xb5c68fe12e5d67c062053ea867eb611a	f
+6586	\\x871d2378e85213212516bffb8ff96144	Ahmet Demir	\\xb5563c6db8f2869a79c1488f333098ee	f
+6587	\\xd82d38560ba3fb74793c31d42cb5a44b	Fatma Demir	\\x9ca8d3696fcc3684d94fd3f1327b6cec	f
+6588	\\xe5152333f1fe3b7dd434319ccf68cddb	Can Demir	\\x304434404d15092637673bb40524f1b6	f
+6589	\\x01f64109373b46ea9dc33efcb5e28940	Ece Demir	\\x591029dc07875825a4da5d0835922467	f
+6590	\\x1b51ea7df7f13fe7ad9a8dd9d125fbed	Emre Demir	\\x75d0d9dbe93dc1306daf8907895831bd	f
+6591	\\xb029bbee4ca45180db35db4f2f63df75	Selin Demir	\\x26c7b9c9b1145c7dc8df84ccd1bb5a38	f
+6592	\\xf7c28fcfee24e8f01c4a8e13fe6bd3bf	Burak Demir	\\x309aef6b185ed679a791b38698221eb7	f
+6593	\\x153485704f128d33e49306a36f2e6018	Deniz Demir	\\x0c4c447fe455c4db1925097feec1641b	f
+6594	\\x0ee7449f301d0b029332bc4c93869ec3	Ali Şahin	\\x9c8ba0465dfe209e01dccc1b0bc95a37	f
+6595	\\xf0fa0fbdfe75e48c0c02df3f1be834cf	Ayşe Şahin	\\xb01e2581e18dd2e0515001c20c21e187	f
+6596	\\x5d1b2ca746c7dbe80b2febc50cc5ca81	Mehmet Şahin	\\x02255aea8099a893b930e43fc1d07757	f
+6597	\\x712a934c6e55182842100792f6221b17	Zeynep Şahin	\\x2f34097e5c2d0acfb3dd7612dfaf9073	f
+6598	\\x3276debbd32e3a4c22b7ea4f988aa42f	Mustafa Şahin	\\xc95234c1f18d457edfb6e04bdc27d7cd	f
+6599	\\xb69f0ee26ce22d7b930e30fcd51ac79c	Elif Şahin	\\x4297a23e1de4f25147f741ff41e4c519	f
+6600	\\x1e94b3dfaec701e76da474f8f3e60f7f	Ahmet Şahin	\\x03dd10f610295805af3d27c1a9f6c851	f
+6601	\\x9bc4bb5cfdb7b93d4192d3cc98c6e851	Fatma Şahin	\\x2fc775422ea20a167289af16643cf5d5	f
+6602	\\x8c85869d8870edca8c3194f2948f6fbe	Can Şahin	\\x930ad456232d3c3837b525e88e483a91	f
+6603	\\x6881d02da642613f0a09af38c0e026f6	Ece Şahin	\\xbd0ecb9e4e8b3a93bc28b67181b1fe03	f
+6604	\\x2028fbee8e7345808299cc4126f98045	Emre Şahin	\\x7a49648f7f26031fed039dc0575b7045	f
+6605	\\xc9212f6fa7178f35d992c606d1926246	Selin Şahin	\\xc37ee2eedb3eb838de95fbdba18440a4	f
+6606	\\x044cc1bdbb5982e34018858f7cffbde6	Burak Şahin	\\xc2cc68e059faef2c1bd178de5024b698	f
+6607	\\xb5cf08d0cf3a84e55478109e2ba0c609	Deniz Şahin	\\x90e85d0bc30848bdeab1d49183fee6a3	f
+6608	\\x6df75bbff24c5039a5fd088930e5279a	Ali Çelik	\\x24a547f3540b8eaf86be2975255ba420	f
+6609	\\xb8d71df12254a8e8e255dc2b872e97b5	Ayşe Çelik	\\x14a06b560774068d638355d36bf51ed9	f
+6610	\\x90f1bc25f5c91bfc4f8f16984835df81	Mehmet Çelik	\\xd5284eb78f7693828e77fa934361159c	f
+6611	\\x8b781e9c971919ff061ac7423127d860	Zeynep Çelik	\\xe8253434664e6c07f7597093ce67e34b	f
+6612	\\x0fb059397b69eda98d81e8fe1f9cd031	Mustafa Çelik	\\xa99219c64a212c18b77654576d43dcdc	f
+6613	\\x6e6be000c49c979a4662b2897423ec58	Elif Çelik	\\xca05ddde81fd61eaf49d33db81ae1f35	f
+6614	\\xa296f9ab78a4051d5d3a8b9a6fa9ad94	Ahmet Çelik	\\x1b882a88c3d96245b13826592270cc2d	f
+6615	\\x22f3b407336f92f8de68da9412da7550	Fatma Çelik	\\x798dde50b5d6864d5d94b06738c753ee	f
+6616	\\x5ff464d266a84db09349461337d7a71b	Can Çelik	\\xfd09b9fafe40e02b8fecccc7da97500b	f
+6617	\\x49c138b95707536f895cb33997d63743	Ece Çelik	\\x4835cbef1890d6e9cfbf06f79544af38	f
+6618	\\xf2dee51c8bd90861baac5349211d4847	Tülin Hızlı	\\x59d309dffe7b9874d67fceec6cb8b6a7	f
+6619	\\xb33d3cf549b9c7efdbc7ea4c4c10e6df	Rıza Aktaş	\\x5e16b6db5f293961abd37c4a03a5c5da	f
+6620	\\xe97f4d74a300597c21e13959b379bf0a	Melek Bayram	\\x9d07f29c5538eeb37af8156ecd368ee9	f
+6621	\\x326b6ebbdbc17dbc97aab91ae4672960	Cengiz Çınar	\\x15bc265c0617ce5103519fbb71c62ed0	f
+6622	\\xa23c86d9bbf533ef04261d166b12a4ce	Aylin Duman	\\xb0089f1e2073a867029c046ce3b8b023	f
+6623	\\xfff2f15739f7f4a7ad162b6d44b9432c	Selim Erkan	\\x30db3a9740aa84cbc5859942aec843dd	f
+6624	\\x1c69f02d559bf5d7ce103114927d071a	Nazan Fidan	\\xf55ab6612a890c01c75f26b32199f1d5	f
+6625	\\x55e94f6bce4d22fc74e40ccec91f121e	Orhan Gezer	\\x734fb52e22c40e8ef04a32ca1c09293b	f
+6626	\\x0796612544af92e12dc7708ab25f3386	Berna Hızlı	\\xff4ba915de1c17f80dd42e1d0e394bb3	f
+6627	\\xab74354ab7b14e1f760d716201b02d7a	Kaya Aktaş	\\x1a11e8d0ba6347e3f66fe0cac3e9340c	f
+6628	\\x7892ea8f53eb4a9e7332087c685a9524	Tülin Bayram	\\x95422286651b7a512b31d67ee40b40f1	f
+6629	\\x0147ac8c0a217969287b9742dab4e121	Rıza Çınar	\\x498d65f92815e2654c8c2895beee9ac9	f
+6630	\\x9cddaa7dcc2a1cfa69d9742e9c7b48ab	Melek Duman	\\x7105ff66013454896d4fd95df764e5f9	f
+6631	\\x1b872a8c2092e9771aa8212f510320f3	Cengiz Erkan	\\xa07e200d80a1b5fa836dcead646fe5e7	f
+6632	\\x57e26ac756f32fe09be5e6654ec691b7	Aylin Fidan	\\x2f1b7a422eccde17525f86ed8ad87b64	f
+1	\\xd1dafefae9b20f3faa4de0e1967c7af0	kadir onat	\\xd09e862374993ad7334a3b31a0b54cab	f
+6502	\\x7956a26cde0a169103830a55fb3f7e25	Ahmet Arslan	\\x7e9358157fd41a31e7374ccafc0e0ca9	f
+6634	\\xf40a67b86eb5abb8d26444d4f0a7d7ef	DENİZ KAYA	\\xe89d6519606c2cb1555ce6c91a269171	f
+6635	\\x760a11b1054f1f438333f3bc70208541	fdafasf12345678978	\\xd737dde88f418c97af9f89a226abeadc	f
+1590	\\xfd0cba2b31df78996c0889ad3cf48cb7	Deniz Kaya	\\xc2fc99c5ba91edc88a6ccaaa140b5aa9	f
+6636	\\x70323aa45e12c43e68acd8c969e54775	Deniz Kaya	\\x63e52352b01acf5238fab7b7b452c957	f
 \.
 
 
@@ -17234,6 +19692,7 @@ COPY public.yolcu_talebi (id, bilet_id, tur, aciklama, durum, olusturma, olustur
 20	82094	Görme/işitme engelli	Görme engelli, refakatçi yok	Karsilandi	2026-12-20 15:32:19.938722	ayse
 21	82082	Medikal ekipman	Taşınabilir oksijen cihazı	Karsilandi	2026-12-20 15:32:19.938722	ayse
 22	82500	Evcil hayvan		Reddedildi	2026-12-20 16:06:03.973732	satis
+23	82502	Özel yemek	-ketojenik diyet yemeği	Karsilandi	2026-12-20 20:23:06.470896	satis
 \.
 
 
@@ -17248,14 +19707,14 @@ SELECT pg_catalog.setval('public.ariza_kaydi_id_seq', 4, true);
 -- Name: bagaj_etiket_sira; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.bagaj_etiket_sira', 124802, true);
+SELECT pg_catalog.setval('public.bagaj_etiket_sira', 124803, true);
 
 
 --
 -- Name: bagaj_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.bagaj_id_seq', 24802, true);
+SELECT pg_catalog.setval('public.bagaj_id_seq', 24803, true);
 
 
 --
@@ -17269,14 +19728,14 @@ SELECT pg_catalog.setval('public.bakim_kaydi_id_seq', 7, true);
 -- Name: bilet_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.bilet_id_seq', 82500, true);
+SELECT pg_catalog.setval('public.bilet_id_seq', 82503, true);
 
 
 --
 -- Name: calisan_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.calisan_id_seq', 510, true);
+SELECT pg_catalog.setval('public.calisan_id_seq', 516, true);
 
 
 --
@@ -17290,7 +19749,7 @@ SELECT pg_catalog.setval('public.departman_id_seq', 14, true);
 -- Name: gelir_onay_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.gelir_onay_id_seq', 1, true);
+SELECT pg_catalog.setval('public.gelir_onay_id_seq', 3, true);
 
 
 --
@@ -17304,7 +19763,7 @@ SELECT pg_catalog.setval('public.havalimani_id_seq', 29, true);
 -- Name: iocc_olay_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.iocc_olay_id_seq', 25, true);
+SELECT pg_catalog.setval('public.iocc_olay_id_seq', 27, true);
 
 
 --
@@ -17325,7 +19784,7 @@ SELECT pg_catalog.setval('public.kullanici_id_seq', 19, true);
 -- Name: pnr_sira; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.pnr_sira', 82500, true);
+SELECT pg_catalog.setval('public.pnr_sira', 82503, true);
 
 
 --
@@ -17350,17 +19809,10 @@ SELECT pg_catalog.setval('public.sezon_tarifesi_id_seq', 6, true);
 
 
 --
--- Name: sikayet_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
---
-
-SELECT pg_catalog.setval('public.sikayet_id_seq', 1, false);
-
-
---
 -- Name: standby_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.standby_id_seq', 2146, true);
+SELECT pg_catalog.setval('public.standby_id_seq', 2417, true);
 
 
 --
@@ -17395,14 +19847,14 @@ SELECT pg_catalog.setval('public.vardiya_id_seq', 197, true);
 -- Name: yolcu_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.yolcu_id_seq', 6633, true);
+SELECT pg_catalog.setval('public.yolcu_id_seq', 6636, true);
 
 
 --
 -- Name: yolcu_talebi_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.yolcu_talebi_id_seq', 22, true);
+SELECT pg_catalog.setval('public.yolcu_talebi_id_seq', 23, true);
 
 
 --
@@ -17630,14 +20082,6 @@ ALTER TABLE ONLY public.rotar_maliyet
 
 
 --
--- Name: sadakat sadakat_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sadakat
-    ADD CONSTRAINT sadakat_pkey PRIMARY KEY (yolcu_id);
-
-
---
 -- Name: sefer_ekibi sefer_ekibi_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -17675,14 +20119,6 @@ ALTER TABLE ONLY public.sefer_programi
 
 ALTER TABLE ONLY public.sezon_tarifesi
     ADD CONSTRAINT sezon_tarifesi_pkey PRIMARY KEY (id);
-
-
---
--- Name: sikayet sikayet_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sikayet
-    ADD CONSTRAINT sikayet_pkey PRIMARY KEY (id);
 
 
 --
@@ -17989,6 +20425,13 @@ CREATE TRIGGER ariza_kapatma BEFORE UPDATE ON public.ariza_kaydi FOR EACH ROW EX
 
 
 --
+-- Name: bakim_kaydi bakim_atama; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER bakim_atama BEFORE INSERT OR UPDATE OF teknisyen_id, ucak_id, kategori ON public.bakim_kaydi FOR EACH ROW EXECUTE FUNCTION public.trg_bakim_atama();
+
+
+--
 -- Name: bakim_kaydi bakim_kapatma; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -18007,6 +20450,13 @@ CREATE TRIGGER bilet_satis_kontrol BEFORE INSERT ON public.bilet FOR EACH ROW EX
 --
 
 CREATE TRIGGER sefer_ekibi_ftl AFTER INSERT ON public.sefer_ekibi FOR EACH ROW EXECUTE FUNCTION public.trg_sefer_ekibi_ftl();
+
+
+--
+-- Name: ucak ucak_aktif_kontrol; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER ucak_aktif_kontrol BEFORE UPDATE OF durum ON public.ucak FOR EACH ROW EXECUTE FUNCTION public.trg_ucak_aktif_kontrol();
 
 
 --
@@ -18233,14 +20683,6 @@ ALTER TABLE ONLY public.pilot_tip_yetkisi
 
 
 --
--- Name: sadakat sadakat_yolcu_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sadakat
-    ADD CONSTRAINT sadakat_yolcu_id_fkey FOREIGN KEY (yolcu_id) REFERENCES public.yolcu(id);
-
-
---
 -- Name: sefer_ekibi sefer_ekibi_calisan_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -18321,14 +20763,6 @@ ALTER TABLE ONLY public.sefer
 
 
 --
--- Name: sikayet sikayet_yolcu_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.sikayet
-    ADD CONSTRAINT sikayet_yolcu_id_fkey FOREIGN KEY (yolcu_id) REFERENCES public.yolcu(id);
-
-
---
 -- Name: standby standby_calisan_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -18396,5 +20830,5 @@ ALTER TABLE ONLY public.yolcu_talebi
 -- PostgreSQL database dump complete
 --
 
-\unrestrict b8ivQha1F4XfNqEg2cfB3JwynaQkPlFhi69lMr89v7LaXSakYTQKuOe67roeJl9
+\unrestrict ax193slX9XAeqw2JgqtFyAjVbFlTbd9pBEletjuqRtS5mI68Nq0GrCsiYnzoIyi
 

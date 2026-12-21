@@ -12,5 +12,9 @@ begin;
 \i 09-iocc-alarm.sql
 \i 11-son-kurallar.sql
 \i 12-onay-ve-uyari.sql
+\i 13-kisisel-veri-sifreleme.sql
+\i 14-kullanilmayan-tablolar.sql
+\i 15-aciklamalar.sql
+\i 16-ek-pilotlar.sql
 \i 08-veri-yenile.sql
 commit;

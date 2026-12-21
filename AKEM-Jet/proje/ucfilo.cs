@@ -38,8 +38,10 @@ namespace proje
                     "Hizmet dışı" => "HizmetDisi",
                     _ => "Aktif"
                 };
-                Veritabani.Calistir("update ucak set durum = @durum where kuyruk_no = @kuyruk",
-                    ("durum", vtDurum), ("kuyruk", kuyruk));
+                // Veritabanı kuralı (ucak_aktif_kontrol): açık bakım, uçuşa engel arıza ya da süresi geçmiş
+                // A/C-check varsa uçak Aktif yapılamaz; neden mesaj olarak gösterilir
+                if (!Veritabani.Dene(this, () => Veritabani.Calistir("update ucak set durum = @durum where kuyruk_no = @kuyruk",
+                        ("durum", vtDurum), ("kuyruk", kuyruk)))) return;
                 satir.Cells["Durum"].Value = yeniDurum;
             };
             araclar.Controls.Add(durum);

@@ -38,7 +38,8 @@ returns table (pnr varchar, yolcu varchar, aktarma_sefer text, aktarma_kalkis ti
                otel numeric, ikram numeric, tazminat numeric, yeni_bilet numeric)
 language sql stable as $$
     with s as (
-        select s.*, s.kalkis_zamani + make_interval(mins => s.sure_dakika + s.gecikme_dakika) as plan_inis,
+        -- aktarmalı yolcu, tarifedeki (rötarsız) inişe göre bulunur; böylece rötar kaydedildikten sonra da listede kalır
+        select s.*, s.kalkis_zamani + make_interval(mins => s.sure_dakika) as plan_inis,
                s.kalkis_zamani + make_interval(mins => s.sure_dakika + p_dakika) as yeni_inis
         from sefer s where s.id = p_sefer
     ), m as (select kalem, tutar from rotar_maliyet), ak as (
@@ -56,24 +57,34 @@ language sql stable as $$
     ), sonuc as (
         select ak.*,
                (extract(epoch from ak.s2_kalkis - ak.yeni_inis) / 60)::int as kalan,
-               ak.s2_kalkis < ak.yeni_inis + make_interval(mins => (select tutar from m where kalem = 'Asgari Aktarma Suresi')::int) as kacti,
-               (select a.sefer_no || ' ' || to_char(a.kalkis_zamani, 'DD.MM HH24:MI') from sefer a
-                where a.kalkis_id = ak.kalkis_id and a.varis_id = ak.varis_id and a.durum = 'Planlandi'
-                  and a.kalkis_zamani >= ak.yeni_inis + interval '60 minutes'
-                order by a.kalkis_zamani limit 1) as alt,
-               (select a.kalkis_zamani from sefer a
-                where a.kalkis_id = ak.kalkis_id and a.varis_id = ak.varis_id and a.durum = 'Planlandi'
-                  and a.kalkis_zamani >= ak.yeni_inis + interval '60 minutes'
-                order by a.kalkis_zamani limit 1) as alt_zaman
+               ak.s2_kalkis < ak.yeni_inis + make_interval(mins => (select tutar from m where kalem = 'Asgari Aktarma Suresi')::int) as kacti
         from ak
+    ), alt_ucus as (
+        -- Alternatif: yalnızca aktarmayı kaçıran yolcu için; aynı hatta, kendi rötarıyla birlikte
+        -- asgari aktarma süresinden sonra kalkan ve boş koltuğu olan ilk uçuş
+        select r.*, a.sefer_no as alt_no, a.kalkis as alt_zaman, a.bos
+        from sonuc r
+        left join lateral (
+            select x.sefer_no, x.kalkis_zamani + make_interval(mins => x.gecikme_dakika) as kalkis,
+                   um.toplam_koltuk - (select count(*) from bilet b where b.sefer_id = x.id and b.durum = 'Aktif') as bos
+            from sefer x join ucak u on u.id = x.ucak_id join ucak_model um on um.id = u.model_id
+            where r.kacti and x.kalkis_id = r.kalkis_id and x.varis_id = r.varis_id and x.durum = 'Planlandi' and x.id <> r.s2_id
+              and x.kalkis_zamani + make_interval(mins => x.gecikme_dakika)
+                  >= r.yeni_inis + make_interval(mins => (select tutar from m where kalem = 'Asgari Aktarma Suresi')::int)
+              and um.toplam_koltuk > (select count(*) from bilet b where b.sefer_id = x.id and b.durum = 'Aktif')
+            order by 2 limit 1
+        ) a on true
     )
-    select r.pnr, r.ad_soyad, r.sefer_no, r.s2_kalkis, r.yeni_inis, r.kalan, r.kacti, coalesce(r.alt, 'Yok'),
+    select r.pnr, r.ad_soyad, r.sefer_no, r.s2_kalkis, r.yeni_inis, r.kalan, r.kacti,
+           case when not r.kacti then '-'
+                when r.alt_no is null then 'Yok (bilet iadesi)'
+                else r.alt_no || ' ' || to_char(r.alt_zaman, 'DD.MM HH24:MI') || ' (' || r.bos || ' boş koltuk)' end,
            case when r.kacti and (r.alt_zaman is null or r.alt_zaman::date > r.yeni_inis::date)
                 then (select tutar from m where kalem = 'Otel') else 0 end,
            case when r.kacti then (select tutar from m where kalem = 'Ikram') else 0 end,
            case when r.kacti then (select tutar from m where kalem = case when r.dis_hat then 'Tazminat Dis Hat' else 'Tazminat Ic Hat' end) else 0 end,
            case when r.kacti then r.fiyat else 0 end
-    from sonuc r
+    from alt_ucus r
 $$;
 
 -- ---------- Örnek aktarmalı yolcular (iç hat -> İstanbul -> dış hat) ----------
@@ -84,6 +95,8 @@ declare
     n int := 0;
     y int;
 begin
+    -- TC şifrelendiyse (13-kisisel-veri-sifreleme.sql) örnek yolcular zaten eklenmiştir
+    if (select atttypid from pg_attribute where attrelid = 'yolcu'::regclass and attname = 'tc') = 'bytea'::regtype then return; end if;
     if exists (select 1 from yolcu where tc like '7000000%') then return; end if;
     for gun in select generate_series(current_date, current_date + 3, interval '1 day')::date loop
         for cift in select * from (values ('AK402', 'AK707', 5), ('AK602', 'AK707', 4), ('AK302', 'AK707', 3),

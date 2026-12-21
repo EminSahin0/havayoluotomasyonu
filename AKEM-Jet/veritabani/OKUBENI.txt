@@ -28,3 +28,12 @@ Geri yüklemek için: pg_restore -U postgres -d havayolu_ders --clean havayolu_d
                         vardiya kuralları (vardiya_kural) ve vardiya_planla()
 12-onay-ve-uyari.sql    gelir_analizi(sezon) (gelir_hat_analizi görünümünün yerine), gelir_onay tablosu,
                         gelir_istek() / gelir_karar() (admin onayı), ucucu_uyarilari() (rapor ve FTL uyarısı)
+13-kisisel-veri-sifreleme.sql  yolcu.tc ve yolcu.telefon AES-256 ile şifreli (pgcrypto): sifrele(), coz(), tc_sifrele().
+                        Anahtar veritabanında değil programda (akem.anahtar). psql'de okumak için:
+                        set akem.anahtar = 'AKEM-Jet-2026-kisisel-veri';  select coz(tc), coz(telefon) from yolcu;
+14-kullanilmayan-tablolar.sql  Boş ve kullanılmayan sadakat ve sikayet tablolarını kaldırır.
+15-aciklamalar.sql     Bütün tablo/sütun/görünüm açıklamaları (COMMENT ON). Görmek: select * from tablo_aciklamalari;
+                        pgAdmin: tablo > Properties > Comment; psql: \d+ tablo
+16-ek-pilotlar.sql      A320/A321 yetkili 2 kaptan + 4 birinci subay (2 Ocak sonrası FTL kaynaklı ekip açığını kapatır).
+05 ve 02 içinde ek kural: uçak süresi geçmiş A/C-check ile Aktif yapılamaz (ucak_aktif_kontrol);
+                        standby_planla tekrar çalışınca yalnızca eksik nöbetçiyi tamamlar.

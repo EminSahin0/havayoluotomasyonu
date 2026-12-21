@@ -75,6 +75,19 @@ end $$;
 drop trigger if exists bakim_kapatma on bakim_kaydi;
 create trigger bakim_kapatma before update on bakim_kaydi for each row execute function trg_bakim_kapatma();
 
+-- Bakım işi de yalnızca lisansı uygun teknisyene verilebilir: kayıt açılırken kontrol edilir
+create or replace function trg_bakim_atama() returns trigger language plpgsql as $$
+begin
+    if new.bitis is null and not teknisyen_yetkili(new.teknisyen_id, new.ucak_id, new.kategori) then
+        raise exception 'Yetkisiz atama: % bu uçak modeli için geçerli % lisansına sahip değil.',
+            (select ad_soyad from calisan where id = new.teknisyen_id), new.kategori using errcode = 'P0002';
+    end if;
+    return new;
+end $$;
+drop trigger if exists bakim_atama on bakim_kaydi;
+create trigger bakim_atama before insert or update of teknisyen_id, ucak_id, kategori on bakim_kaydi
+    for each row execute function trg_bakim_atama();
+
 create or replace function trg_ariza_kapatma() returns trigger language plpgsql as $$
 begin
     if new.durum = 'Kapandi' and old.durum = 'Acik' then
@@ -88,6 +101,30 @@ begin
 end $$;
 drop trigger if exists ariza_kapatma on ariza_kaydi;
 create trigger ariza_kapatma before update on ariza_kaydi for each row execute function trg_ariza_kapatma();
+
+-- Uçak "Aktif" (uçuşa hazır) yapılırken kontrol: açık bakım kaydı, uçuşa engel arıza ya da
+-- süresi geçmiş A/C-check varsa reddedilir. Filo ekranından elle durum değiştirme de bu kurala takılır.
+create or replace function trg_ucak_aktif_kontrol() returns trigger language plpgsql as $$
+declare
+    a_kalan numeric := (select aralik_saat from bakim_araligi where tur = 'A-check') - (new.toplam_ucus_saati - new.son_acheck_saati);
+    c_kalan numeric := (select aralik_saat from bakim_araligi where tur = 'C-check') - (new.toplam_ucus_saati - coalesce(new.son_ccheck_saati, 0));
+begin
+    if new.durum = 'Aktif' and old.durum <> 'Aktif' then
+        if exists (select 1 from bakim_kaydi where ucak_id = new.id and bitis is null) then
+            raise exception '% uçağının açık bakım kaydı var. Önce Bakım ekranından bakımı tamamlayın.', new.kuyruk_no using errcode = 'P0001';
+        end if;
+        if exists (select 1 from ariza_kaydi where ucak_id = new.id and durum = 'Acik' and ucusa_engel) then
+            raise exception '% uçağında uçuşa engel açık arıza var. Önce arıza kapatılmalı.', new.kuyruk_no using errcode = 'P0001';
+        end if;
+        if a_kalan < 0 or c_kalan < 0 then
+            raise exception '% uçağının %-check süresi % saat geçmiş. Önce Bakım ekranından bakım kaydı açılıp tamamlanmalı.',
+                new.kuyruk_no, case when a_kalan < 0 then 'A' else 'C' end, round(-least(a_kalan, c_kalan)) using errcode = 'P0001';
+        end if;
+    end if;
+    return new;
+end $$;
+drop trigger if exists ucak_aktif_kontrol on ucak;
+create trigger ucak_aktif_kontrol before update of durum on ucak for each row execute function trg_ucak_aktif_kontrol();
 
 -- Bakım durumu özeti: A-check / C-check kalan saat, açık arıza sayısı
 create or replace view bakim_durumu as

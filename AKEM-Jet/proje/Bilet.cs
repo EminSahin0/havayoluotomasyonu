@@ -32,7 +32,7 @@ internal sealed record Bilet(int Id, string Pnr, string Sefer, string Yolcu, str
 
     private const string Sorgu = """
         select b.id, b.pnr, s.sefer_no || ' ' || to_char(s.kalkis_zamani, 'DD.MM'), y.ad_soyad, b.satin_alan,
-               y.tc, y.telefon, b.paket, b.koltuk_no, b.bindi,
+               coz(y.tc), coz(y.telefon), b.paket, b.koltuk_no, b.bindi,
                coalesce((select g.agirlik from bagaj g where g.bilet_id = b.id), 0),
                b.durum = 'Iptal', s.durum,
                s.sefer_no, k.kod, k.sehir, k.ad, v.kod, v.sehir, v.ad,
@@ -82,7 +82,7 @@ internal sealed record Bilet(int Id, string Pnr, string Sefer, string Yolcu, str
         int bagajHakki = paket switch { "Eco" => 20, "Flex" => 25, "Business" => 30, _ => 0 };
         var satir = Veritabani.Oku("""
             with y as (
-                insert into yolcu (tc, ad_soyad, telefon) values (@tc, @ad, @telefon)
+                insert into yolcu (tc, ad_soyad, telefon) values (tc_sifrele(@tc), @ad, sifrele(@telefon))
                 on conflict (tc) do update set ad_soyad = excluded.ad_soyad, telefon = excluded.telefon
                 returning id)
             insert into bilet (sefer_id, yolcu_id, sinif, paket, fiyat, bagaj_hakki, satin_alan)
@@ -136,7 +136,7 @@ internal sealed record Bilet(int Id, string Pnr, string Sefer, string Yolcu, str
 
     public Bilet YolcuGuncelle(string ad, string telefon)
     {
-        Veritabani.Calistir("update yolcu set ad_soyad = @ad, telefon = @telefon where tc = @tc",
+        Veritabani.Calistir("update yolcu set ad_soyad = @ad, telefon = sifrele(@telefon) where tc = tc_sifrele(@tc)",
             ("ad", ad), ("telefon", telefon), ("tc", KimlikNo));
         return this with { Yolcu = ad, Telefon = telefon };
     }

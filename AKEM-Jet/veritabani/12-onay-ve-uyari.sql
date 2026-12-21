@@ -3,10 +3,12 @@
 -- ---------------------------------------------------------------- 1) Sezona göre hat analizi
 -- p_sezon null: gelecek haftanın sezonu. Satış sütunları seçilen sezonun tarih aralığını,
 -- sezon seçilmediyse önümüzdeki 14 günü kapsar.
+-- Dönüş sütunları değiştiği için önce eskisi kaldırılır
+drop function if exists gelir_analizi(int);
 create or replace function gelir_analizi(p_sezon int)
 returns table (id int, sefer_no text, rota text, model text, kapasite int, gunluk_talep int, gecmis_ort numeric,
                tahmin int, doluluk int, onerilen_model text, fiyat numeric, sezon_fiyati numeric, onerilen_fiyat numeric,
-               satilan int, satis_geliri numeric, sezon text, sezon_carpani numeric)
+               satilan int, satis_geliri numeric, sezon text, sezon_carpani numeric, rota_uzun text)
 language sql stable as $$
     with sezon as (
         select coalesce(max(z.ad), 'Tanımsız') as ad, coalesce(max(z.carpan), 1) as fiyat, coalesce(max(z.talep_carpani), 1) as talep,
@@ -30,7 +32,9 @@ language sql stable as $$
                -- tahmin: baz talep x sezon talep çarpanı; gerçekleşen satış daha yüksekse o esas alınır
                greatest(round(h.gunluk_talep * z.talep), round(coalesce(g.ort, 0)))::int as tahmin,
                hv.ulke <> 'Türkiye' or hk.ulke <> 'Türkiye' as dis_hat,
-               coalesce(st.adet, 0) as adet, coalesce(st.gelir, 0) as gelir, z.ad as sezon, z.fiyat as carpan
+               coalesce(st.adet, 0) as adet, coalesce(st.gelir, 0) as gelir, z.ad as sezon, z.fiyat as carpan,
+               -- ekranda: havalimanı adı (kodu), ör. Esenboğa (ESB) → İstanbul (IST)
+               replace(hk.ad, ' Havalimanı', '') || ' (' || hk.kod || ') → ' || replace(hv.ad, ' Havalimanı', '') || ' (' || hv.kod || ')' as rota_uzun
         from sefer_programi p
         join havalimani hk on hk.id = p.kalkis_id join havalimani hv on hv.id = p.varis_id
         join ucak_model m on m.id = p.model_id
@@ -51,7 +55,7 @@ language sql stable as $$
                                 when 1.0 * t.tahmin / t.kapasite >= 0.85 then 1.08
                                 when 1.0 * t.tahmin / t.kapasite < 0.50 then 0.88
                                 when 1.0 * t.tahmin / t.kapasite < 0.65 then 0.95 else 1 end / 10) * 10,
-           t.adet::int, t.gelir, t.sezon, t.carpan
+           t.adet::int, t.gelir, t.sezon, t.carpan, t.rota_uzun
     from temel t
 $$;
 -- Eski görünümün yerini gelir_analizi(null) aldı
@@ -60,7 +64,7 @@ drop view if exists gelir_hat_analizi;
 -- ---------------------------------------------------------------- 2) Gelir değişikliği onayı
 create table if not exists gelir_onay (
     id serial primary key,
-    tur varchar(10) not null check (tur in ('Fiyat', 'Ucak', 'Talep', 'Sezon', 'Tarife')),
+    tur varchar(10) not null check (tur in ('Fiyat', 'Ucak', 'Talep', 'Sezon', 'SezonSil', 'Tarife')),
     hedef_id int,                       -- sefer_programi.id ya da sezon_tarifesi.id; yeni sezonda boş
     konu text not null,
     eski text not null,
@@ -72,6 +76,10 @@ create table if not exists gelir_onay (
     karar_veren_id int references calisan(id),
     karar_zamani timestamp
 );
+-- Sezon silme isteği türü (tablo önceden oluşturulduysa kısıt güncellenir)
+alter table gelir_onay drop constraint if exists gelir_onay_tur_check;
+alter table gelir_onay add constraint gelir_onay_tur_check
+    check (tur in ('Fiyat', 'Ucak', 'Talep', 'Sezon', 'SezonSil', 'Tarife'));
 -- Aynı konuda tek bekleyen istek olur; yenisi eskisinin yerine geçer
 create unique index if not exists ux_gelir_onay_bekleyen on gelir_onay (tur, hedef_id) where durum = 'Bekliyor';
 
@@ -99,6 +107,11 @@ begin
                    to_char(z.bitis, 'DD.MM.YYYY'), z.carpan, z.talep_carpani)
             into k, e from sezon_tarifesi z where z.id = p_hedef;
         end if;
+    elsif p_tur = 'SezonSil' then
+        select 'Sezonu sil: ' || z.ad, format('%s: %s – %s, fiyat ×%s, talep ×%s', z.ad, to_char(z.baslangic, 'DD.MM.YYYY'),
+               to_char(z.bitis, 'DD.MM.YYYY'), z.carpan, z.talep_carpani), 'Silinecek'
+        into k, e, y from sezon_tarifesi z where z.id = p_hedef;
+        if k is null then raise exception 'Sezon bulunamadı.'; end if;
     else
         k := 'Sezon tarifesini seferlere uygula'; e := 'Mevcut sefer fiyatları';
         select count(*) || ' gelecek sefer: program fiyatı × sezon çarpanı' into y
@@ -148,6 +161,12 @@ begin
     elsif o.tur = 'Sezon' and o.hedef_id is null then
         insert into sezon_tarifesi (ad, baslangic, bitis, carpan, talep_carpani)
         values (o.veri ->> 'ad', (o.veri ->> 'bas')::date, (o.veri ->> 'bit')::date, (o.veri ->> 'carpan')::numeric, (o.veri ->> 'talep')::numeric);
+    elsif o.tur = 'SezonSil' then
+        delete from sezon_tarifesi where id = o.hedef_id;
+        -- silinen sezon için bekleyen düzenleme isteği artık anlamsız
+        update gelir_onay set durum = 'Reddedildi', karar_veren_id = p_karar_veren, karar_zamani = now()
+        where tur = 'Sezon' and hedef_id = o.hedef_id and durum = 'Bekliyor';
+        return o.konu || ': onaylandı, sezon silindi. Sefer fiyatlarına yansıması için "Seferlere Uygula" gerekir.';
     elsif o.tur = 'Sezon' then
         update sezon_tarifesi set ad = o.veri ->> 'ad', baslangic = (o.veri ->> 'bas')::date, bitis = (o.veri ->> 'bit')::date,
                                   carpan = (o.veri ->> 'carpan')::numeric, talep_carpani = (o.veri ->> 'talep')::numeric

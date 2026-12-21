@@ -89,6 +89,14 @@ internal sealed class UcEkipPlanlama : UserControl, IYenilenen
             MessageBox.Show(this, "Bu seferin ekibi yok. Önce \"Otomatik Planla\" ile ekip atayın.");
             return;
         }
+        // Kalkmış ya da boarding'e geçmiş seferin ekibi değişmez; aday listesi açılmadan söylenir
+        if (Veritabani.Deger<bool>("""
+                select not (s.id = any (gunluk_gorev(@c, s.kalkis_zamani::date))) from sefer s where s.id = @s
+                """, ("s", secim.Sefer), ("c", eski)))
+        {
+            MessageBox.Show(this, "Bu seferin kalkış saati geçmiş ya da boarding başlamış; ekibi değiştirilemez.");
+            return;
+        }
         var satir = tablo.SelectedRows[0];
         Cursor.Current = Cursors.WaitCursor;
         var adaylar = Veritabani.Oku("select ad_soyad, secenek, aciklama, calisan_id from ekip_degisim_adaylari(@s, @c)",

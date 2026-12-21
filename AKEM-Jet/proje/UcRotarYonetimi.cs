@@ -9,9 +9,11 @@ internal sealed class UcRotarYonetimi : UserControl, IYenilenen
     private readonly ComboBox sefer = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 370 };
     private readonly NumericUpDown dakika = new() { Minimum = 0, Maximum = 1440, Increment = 15, Value = 120, Width = 80 };
     private readonly TextBox neden = new() { Width = 200, PlaceholderText = "Rötar nedeni" };
-    private readonly Label maliyet = new() { Dock = DockStyle.Bottom, Height = 46, ForeColor = EkranStili.Lacivert, Font = new Font("Segoe UI", 10F, FontStyle.Bold) };
-    private readonly DataGridView yolcular = EkranStili.YeniTablo("PNR", "Yolcu", "Aktarma", "Aktarma kalkış", "Kalan süre", "Durum", "Alternatif", "Otel", "İkram", "Tazminat", "Yeni bilet");
+    private readonly Label maliyet = new() { Dock = DockStyle.Bottom, Height = 64, ForeColor = EkranStili.Lacivert, Font = new Font("Segoe UI", 10F, FontStyle.Bold) };
+    private readonly DataGridView yolcular = EkranStili.YeniTablo("Sefer", "PNR", "Yolcu", "Aktarma", "Aktarma kalkış", "Kalan süre", "Durum", "Alternatif", "Maliyet (TL)");
+    private readonly DataGridView zincir = EkranStili.YeniTablo("Sefer", "Rota", "Plan", "Yeni kalkış", "Rötar", "Yolcu", "Kapı");
     private readonly DataGridView ucaklar = EkranStili.YeniTablo("Kuyruk no", "Model", "Koltuk", "Tür", "Takas edilen sefer", "Açıklama");
+    private readonly Label ucakBilgi = new() { Dock = DockStyle.Bottom, Height = 52, ForeColor = EkranStili.Lacivert, Padding = new Padding(4, 4, 4, 0) };
     private readonly DataGridView ekip = EkranStili.YeniTablo("Ad soyad", "Görev", "Görev süresi (şimdi)", "Rötarla", "FTL durumu");
     private readonly DataGridView secenekler = EkranStili.YeniTablo("Aday", "Seçenek", "Açıklama");
     private readonly bool duzenleyebilir;
@@ -43,17 +45,23 @@ internal sealed class UcRotarYonetimi : UserControl, IYenilenen
         }
 
         var duzen = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2 };
-        duzen.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
-        duzen.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-        duzen.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
-        duzen.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
+        duzen.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 60));
+        duzen.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 40));
+        duzen.RowStyles.Add(new RowStyle(SizeType.Percent, 46));
+        duzen.RowStyles.Add(new RowStyle(SizeType.Percent, 54));
 
-        var yolcuKutusu = Kutu("1) Bağlantılı yolcu (transfer) analizi", yolcular);
+        // Üstte solda aktarmalı yolcular, sağda aynı uçağın zincirleme gecikecek seferleri
+        var yolcuKutusu = Kutu("1) Bağlantılı yolcu (transfer) analizi — zincirdeki bütün seferler", yolcular);
         yolcuKutusu.Controls.Add(maliyet);
         duzen.Controls.Add(yolcuKutusu, 0, 0);
-        duzen.SetColumnSpan(yolcuKutusu, 2);
+        duzen.Controls.Add(Kutu("Zincirleme etkilenen seferler (aynı uçak, aynı gün)", zincir), 1, 0);
+        yolcular.Columns[0].FillWeight = 60;
+        yolcular.Columns[1].FillWeight = 95;
+        yolcular.Columns[7].FillWeight = 210;
+        zincir.Columns[1].FillWeight = 110;
 
         var ucakKutusu = Kutu("2) Uçak değişimi (aircraft swap)", ucaklar);
+        ucakKutusu.Controls.Add(ucakBilgi);
         if (duzenleyebilir) DugmeEkle(ucakKutusu, "Seçili Uçağı Ata", UcakDegistir);
         duzen.Controls.Add(ucakKutusu, 0, 1);
 
@@ -121,32 +129,49 @@ internal sealed class UcRotarYonetimi : UserControl, IYenilenen
     private void Analiz()
     {
         yolcular.Rows.Clear();
+        zincir.Rows.Clear();
         ucaklar.Rows.Clear();
+        ucakBilgi.Text = "";
         ekip.Rows.Clear();
         secenekler.Rows.Clear();
         maliyet.Text = "Bu tarihte kalkmamış sefer yok. Başka bir tarih seçin.";
         if (SeciliSefer is not int id) return;
         int dk = (int)dakika.Value;
 
+        // Zincir: rötar aynı uçağın o günkü sonraki seferlerine yayılır (rotar_zinciri, kaydetmeden hesaplar)
+        int gecikenSefer = 0, gecikenYolcu = 0;
+        foreach (var s in Veritabani.Oku("""
+            select sefer_no, rota, to_char(plan_kalkis, 'HH24:MI'), to_char(yeni_kalkis, 'HH24:MI'), gecikme, yolcu, coalesce(kapi, '-'), sefer_id
+            from rotar_zinciri(@id, @dk)
+            """, ("id", id), ("dk", dk)))
+        {
+            int g = (int)s[4];
+            int satir = zincir.Rows.Add(s[0], s[1], s[2], s[3], g > 0 ? $"+{g} dk" : "Etkilenmiyor", s[5], s[6]);
+            if (g > 0) { gecikenSefer++; gecikenYolcu += (int)s[5]; }
+            zincir.Rows[satir].DefaultCellStyle.BackColor = (int)s[7] == id ? EkranStili.Kirmizi : g > 0 ? EkranStili.Sari : EkranStili.Yesil;
+        }
+        zincir.ClearSelection();
+
         decimal otel = 0, ikram = 0, tazminat = 0, bilet = 0;
         int kacan = 0;
         foreach (var s in Veritabani.Oku("""
-            select pnr, yolcu, aktarma_sefer, to_char(aktarma_kalkis, 'DD.MM HH24:MI'), kalan_dk, kaciriyor, alternatif,
+            select etkilenen_sefer, pnr, yolcu, aktarma_sefer, to_char(aktarma_kalkis, 'DD.MM HH24:MI'), kalan_dk, kaciriyor, alternatif,
                    otel, ikram, tazminat, yeni_bilet
-            from rotar_etkisi(@id, @dk) order by kaciriyor desc, aktarma_kalkis
+            from rotar_zincir_etkisi(@id, @dk) order by kaciriyor desc, aktarma_kalkis
             """, ("id", id), ("dk", dk)))
         {
-            bool kaciriyor = (bool)s[5];
-            int satir = yolcular.Rows.Add(s[0], s[1], s[2], s[3], EkranStili.SaatDakika(Math.Max(0, (int)s[4])) + (((int)s[4]) < 0 ? " (geç)" : ""),
-                kaciriyor ? "Aktarmayı kaçırıyor" : "Yetişiyor", s[6], $"{s[7]:N0}", $"{s[8]:N0}", $"{s[9]:N0}", $"{s[10]:N0}");
+            bool kaciriyor = (bool)s[6];
+            int satir = yolcular.Rows.Add(s[0], s[1], s[2], s[3], s[4], EkranStili.SaatDakika(Math.Max(0, (int)s[5])) + (((int)s[5]) < 0 ? " (geç)" : ""),
+                kaciriyor ? "Kaçırıyor" : "Yetişiyor", s[7], $"{(decimal)s[8] + (decimal)s[9] + (decimal)s[10] + (decimal)s[11]:N0}");
             yolcular.Rows[satir].DefaultCellStyle.BackColor = kaciriyor ? EkranStili.Kirmizi : EkranStili.Yesil;
             if (!kaciriyor) continue;
             kacan++;
-            otel += (decimal)s[7]; ikram += (decimal)s[8]; tazminat += (decimal)s[9]; bilet += (decimal)s[10];
+            otel += (decimal)s[8]; ikram += (decimal)s[9]; tazminat += (decimal)s[10]; bilet += (decimal)s[11];
         }
-        maliyet.Text = yolcular.Rows.Count == 0
-            ? "Bu seferde aktarmalı yolcu yok, bağlantı kaçıran olmaz. (Aktarmalı yolcular için soldaki kutuyu işaretleyin.)"
-            : $"{yolcular.Rows.Count} aktarmalı yolcudan {kacan} kişi bağlantısını kaçırıyor.  Maliyet: otel {otel:N0} + ikram {ikram:N0} + tazminat {tazminat:N0} + yeni bilet {bilet:N0} = {otel + ikram + tazminat + bilet:N0} TL";
+        string zincirOzet = $"Rötar {gecikenSefer} sefere yayılıyor, {gecikenYolcu} yolcu gecikiyor. ";
+        maliyet.Text = zincirOzet + (yolcular.Rows.Count == 0
+            ? "Zincirdeki seferlerde aktarmalı yolcu yok, bağlantı kaçıran olmaz."
+            : $"{yolcular.Rows.Count} aktarmalı yolcudan {kacan} kişi bağlantısını kaçırıyor.  Maliyet: otel {otel:N0} + ikram {ikram:N0} + tazminat {tazminat:N0} + yeni bilet {bilet:N0} = {otel + ikram + tazminat + bilet:N0} TL");
 
         foreach (var s in Veritabani.Oku("""
             select kuyruk_no, model, kapasite, tur, coalesce(diger_sefer_no || ' (' || diger_yolcu || ' yolcu)', '-'), aciklama,
@@ -154,6 +179,15 @@ internal sealed class UcRotarYonetimi : UserControl, IYenilenen
             from ucak_degisim_adaylari(@id) order by tur, kuyruk_no
             """, ("id", id)))
             ucaklar.Rows[ucaklar.Rows.Add(s[..6])].Tag = ((int)s[6], s[7] as int?);
+        // Aday yoksa nedenini yaz: uçak ancak kalkış havalimanında boşta ya da ±2 saatte oradan kalkan bir iç hat seferinde olabilir
+        ucakBilgi.Text = ucaklar.Rows.Count > 0
+            ? "Boşta: kalkış havalimanında bekleyen uçak.  Takas: aynı yerden ±2 saatte kalkan, daha az yolculu iç hat seferinin uçağı."
+            : Veritabani.Deger<string>("""
+                select format('Uygun uçak yok: sefer %s havalimanından kalkıyor; orada boşta uçak ya da ±2 saat içinde kalkan takas edilebilecek iç hat seferi yok. Pilotların yetkili olduğu model: %s.',
+                              h.kod, coalesce((select string_agg(distinct m.ad, ', ') from sefer_ekibi se join pilot_tip_yetkisi t on t.pilot_id = se.calisan_id
+                                               join ucak_model m on m.id = t.model_id where se.sefer_id = s.id and se.gorev = 'Kaptan'), '-'))
+                from sefer s join havalimani h on h.id = s.kalkis_id where s.id = @id
+                """, ("id", id));
 
         foreach (var s in Veritabani.Oku("""
             select ad_soyad, gorev, fdp_simdi, fdp_rotarli, coalesce(ihlal, 'Uygun'), calisan_id
@@ -191,11 +225,16 @@ internal sealed class UcRotarYonetimi : UserControl, IYenilenen
 
     private void UcakDegistir()
     {
-        if (SeciliSefer is not int id || ucaklar.CurrentRow?.Tag is not ValueTuple<int, int?> ucakSecimi) return;
+        if (SeciliSefer is not int id || ucaklar.SelectedRows.Count == 0 || ucaklar.SelectedRows[0].Tag is not ValueTuple<int, int?> ucakSecimi)
+        {
+            MessageBox.Show(this, ucaklar.Rows.Count == 0 ? "Bu sefer için uygun uçak yok. Nedeni tablonun altında yazıyor." : "Tablodan bir uçak seçin.");
+            return;
+        }
+        var satir = ucaklar.SelectedRows[0];
         var (ucak, diger) = ucakSecimi;
         string ozet = diger is null
-            ? $"{ucaklar.CurrentRow.Cells[0].Value} uçağı bu sefere ve uçağın günün kalan seferlerine atansın mı?"
-            : $"{ucaklar.CurrentRow.Cells[0].Value} ile takas yapılsın mı? {ucaklar.CurrentRow.Cells[4].Value} seferi gecikmeli uçağı alacak.";
+            ? $"{satir.Cells[0].Value} uçağı bu sefere ve uçağın günün kalan seferlerine atansın mı?"
+            : $"{satir.Cells[0].Value} ile takas yapılsın mı? {satir.Cells[4].Value} seferi gecikmeli uçağı alacak.";
         if (MessageBox.Show(this, ozet, "Uçak değişimi", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
         Veritabani.Dene(this, () =>
         {
@@ -208,8 +247,8 @@ internal sealed class UcRotarYonetimi : UserControl, IYenilenen
 
     private void EkipDegistir()
     {
-        if (SeciliSefer is not int id || ekip.CurrentRow?.Tag is not int eski ||
-            secenekler.CurrentRow?.Tag is not ValueTuple<int, int?> secim)
+        if (SeciliSefer is not int id || ekip.SelectedRows.Count == 0 || ekip.SelectedRows[0].Tag is not int eski ||
+            secenekler.SelectedRows.Count == 0 || secenekler.SelectedRows[0].Tag is not ValueTuple<int, int?> secim)
         {
             MessageBox.Show(this, "Üstteki tablodan bir ekip üyesi, alttakinden bir seçenek seçin.");
             return;

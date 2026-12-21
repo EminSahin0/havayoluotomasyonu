@@ -9,7 +9,9 @@
 --   * kara listedeki yolcu(lar)
 -- Geri kalan biletler, bagajları, talepleri ve biletsiz kalan yolcular silinir.
 -- Seferler, ekip planı ve çalışanlar değişmez. Tekrar çalıştırılabilir.
+-- TC ve telefon şifreli olduğu için (13-kisisel-veri-sifreleme.sql) anahtar gerekir.
 -- =====================================================================
+set akem.anahtar = 'AKEM-Jet-2026-kisisel-veri';
 
 -- Verilen gün için sunum biletlerini tamamlar (eksik olanları ekler).
 create or replace function sunum_gunu_biletleri(p_gun date) returns int language plpgsql as $$
@@ -26,14 +28,14 @@ begin
     -- 1) Her seferde 2 normal bilet
     for s in select id from sefer where kalkis_zamani::date = p_gun and durum <> 'Iptal' loop
         eksik := 2 - (select count(*) from bilet b join yolcu yy on yy.id = b.yolcu_id
-                      where b.sefer_id = s.id and b.durum = 'Aktif' and b.satin_alan is null and yy.tc not like '7000000%');
+                      where b.sefer_id = s.id and b.durum = 'Aktif' and b.satin_alan is null and coz(yy.tc) not like '7000000%');
         for i in 1 .. greatest(eksik, 0) loop
             n := n + 1;
             insert into yolcu (tc, ad_soyad, telefon)
-            values ('6' || lpad((1000000000 + n * 7919 % 899999999)::text, 10, '0'),
+            values (tc_sifrele('6' || lpad((1000000000 + n * 7919 % 899999999)::text, 10, '0')),
                     (array['Ali','Ayşe','Mehmet','Zeynep','Mustafa','Elif','Ahmet','Fatma','Can','Ece','Emre','Selin','Burak','Deniz'])[1 + n % 14] || ' ' ||
                     (array['Yılmaz','Kaya','Demir','Şahin','Çelik','Yıldız','Aydın','Öztürk','Arslan','Doğan','Koç','Kurt'])[1 + (n / 14) % 12],
-                    '0533' || lpad((4440000 + n % 5559999)::text, 7, '0'))
+                    sifrele('0533' || lpad((4440000 + n % 5559999)::text, 7, '0')))
             on conflict (tc) do nothing
             returning id into y;
             continue when y is null;
@@ -48,7 +50,7 @@ begin
             select b.id, row_number() over (partition by b.sefer_id order by b.id) sira
             from bilet b join yolcu yy on yy.id = b.yolcu_id join sefer x on x.id = b.sefer_id
             where x.kalkis_zamani::date = p_gun and b.durum = 'Aktif' and b.satin_alan is null
-              and yy.tc not like '7000000%' and b.sinif = 'Ekonomi') t
+              and coz(yy.tc) not like '7000000%' and b.sinif = 'Ekonomi') t
         where sira = 1)
     update bilet b set check_in_yapildi = true, koltuk_no = (3 + b.id % 10)::text || substr('ABCDEF', 1 + b.id % 6, 1)
     from ilk where ilk.id = b.id and not b.check_in_yapildi;
@@ -60,14 +62,14 @@ begin
     -- 3) 10 aktarmalı yolcu (Rötar Yönetimi ekranı için), üç ayrı bağlantıda
     for cift in select * from (values ('AK402', 'AK707', 5), ('AK204', 'AK703', 3), ('AK104', 'AK703', 2)) v(gelen, giden, adet) loop
         eksik := cift.adet - (select count(*) from bilet b join yolcu yy on yy.id = b.yolcu_id join sefer x on x.id = b.sefer_id
-                              where yy.tc like '7000000%' and x.sefer_no = cift.gelen and x.kalkis_zamani::date = p_gun);
+                              where coz(yy.tc) like '7000000%' and x.sefer_no = cift.gelen and x.kalkis_zamani::date = p_gun);
         for i in 1 .. greatest(eksik, 0) loop
-            a := (select coalesce(max(substr(tc, 8)::int), 0) from yolcu where tc like '7000000%') + 1;
+            a := (select coalesce(max(substr(coz(tc), 8)::int), 0) from yolcu where coz(tc) like '7000000%') + 1;
             insert into yolcu (tc, ad_soyad, telefon)
-            values ('7000000' || lpad(a::text, 4, '0'),
+            values (tc_sifrele('7000000' || lpad(a::text, 4, '0')),
                     (array['Selim','Nazan','Orhan','Berna','Kaya','Tülin','Rıza','Melek','Cengiz','Aylin'])[1 + a % 10] || ' ' ||
                     (array['Aktaş','Bayram','Çınar','Duman','Erkan','Fidan','Gezer','Hızlı'])[1 + a % 8],
-                    '0532' || lpad((5550000 + a)::text, 7, '0'))
+                    sifrele('0532' || lpad((5550000 + a)::text, 7, '0')))
             returning id into y;
             insert into bilet (sefer_id, yolcu_id, fiyat)
             select x.id, y, x.fiyat from sefer x where x.sefer_no in (cift.gelen, cift.giden) and x.kalkis_zamani::date = p_gun;
@@ -103,7 +105,7 @@ create temp table tutulan_bilet on commit drop as
 select b.id from bilet b where b.satin_alan = 'musteri'
 union
 select b.id from bilet b join yolcu y on y.id = b.yolcu_id join sefer s on s.id = b.sefer_id
-where y.tc like '7000000%' and s.sefer_no in ('AK402', 'AK707', 'AK204', 'AK104', 'AK703')
+where coz(y.tc) like '7000000%' and s.sefer_no in ('AK402', 'AK707', 'AK204', 'AK104', 'AK703')
   and s.kalkis_zamani::date in (select gun from tutulan_gun)
 union
 select id from (
@@ -111,7 +113,7 @@ select id from (
                                     order by b.check_in_yapildi desc, b.durum = 'Aktif' desc, b.id) as sira
     from bilet b join sefer s on s.id = b.sefer_id join yolcu y on y.id = b.yolcu_id
     where s.kalkis_zamani::date in (select gun from tutulan_gun)
-      and y.tc not like '7000000%' and b.satin_alan is null
+      and coz(y.tc) not like '7000000%' and b.satin_alan is null
 ) x
 where sira <= 2;
 
@@ -120,11 +122,19 @@ delete from bagaj where bilet_id not in (select id from tutulan_bilet);
 delete from bilet where id not in (select id from tutulan_bilet);
 delete from yolcu y
 where not y.kara_liste
-  and not exists (select 1 from bilet b where b.yolcu_id = y.id)
-  and not exists (select 1 from sadakat s where s.yolcu_id = y.id)
-  and not exists (select 1 from sikayet s where s.yolcu_id = y.id);
+  and not exists (select 1 from bilet b where b.yolcu_id = y.id);
 
 select gecmis_seferleri_kapat() as kapatilan_gecmis_sefer;
+
+-- Giriş hesabı olmayan uçucu personel mobil uygulamadan "göreve hazırım" bildirimini yapmış sayılır.
+-- Böylece IOCC yalnızca deneme hesaplarını (ahmet.arslan, seda.ay ...) "check-in yok" diye işaretler;
+-- yoksa IOCC açılınca bütün ekip nöbetçiyle değiştirilmeye çalışılırdı.
+insert into ekip_checkin (calisan_id, gun, zaman)
+select g.calisan_id, g.gun, g.rapor_saati - interval '2 hours'
+from ekip_gorev_gunu g
+where g.gun between current_date and current_date + 3
+  and not exists (select 1 from kullanici k where k.calisan_id = g.calisan_id)
+on conflict do nothing;
 select gun, sunum_gunu_biletleri(gun) as eklenen_bilet from tutulan_gun where gun >= current_date order by gun;
 
 commit;

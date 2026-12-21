@@ -9,7 +9,7 @@ internal sealed class UcGelirYonetimi : UserControl, IYenilenen
 {
     private readonly Hesap hesap;
     private readonly DataGridView hatlar = EkranStili.YeniTablo("Sefer", "Rota", "Model", "Koltuk", "Baz talep", "14 gün ort. satış",
-        "Tahmini talep", "Doluluk %", "Önerilen model", "Fiyat", "Sezon fiyatı", "Önerilen fiyat", "Satılan bilet", "Satış geliri (TL)");
+        "Tahmini talep", "Talep / koltuk %", "Önerilen model", "Fiyat", "Sezon fiyatı", "Önerilen fiyat", "Satılan bilet", "Satış geliri (TL)");
     private readonly ComboBox sezonFiltre = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 270, Margin = new Padding(3, 7, 8, 3) };
     private readonly List<int?> sezonIdleri = [];
     private readonly List<Button> oneriDugmeleri = [];
@@ -54,13 +54,16 @@ internal sealed class UcGelirYonetimi : UserControl, IYenilenen
                 if (sezonlar.SelectedRows.Count > 0 && sezonlar.SelectedRows[0].Tag is int id) SezonDuzenle(id);
                 else MessageBox.Show(this, "Tablodan bir sezon seçin.");
             }, anaIslem: false));
+            sezonUst.Controls.Add(EkranStili.YeniDugme("Sil", SezonSil, anaIslem: false));
             sezonUst.Controls.Add(EkranStili.YeniDugme("Seferlere Uygula", () => Iste("Tarife", null, new { }), anaIslem: false));
         }
         // Hat analizi tablosu alanın üçte ikisini kullanır; satırlar ve yazılar da büyütüldü
         hatlar.Font = sezonlar.Font = new Font("Segoe UI", 10F);
         hatlar.RowTemplate.Height = 30;
         hatlar.ColumnHeadersHeight = 46;
-        hatlar.Columns[1].FillWeight = 120;
+        // Rota sütunu havalimanı adı ve koduyla uzun olduğundan geniş, sayı sütunları dar tutulur
+        float[] genislik = [60, 285, 85, 60, 65, 70, 70, 75, 85, 65, 70, 75, 65, 90];
+        for (int i = 0; i < genislik.Length; i++) hatlar.Columns[i].FillWeight = genislik[i];
         var bolme = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, Size = new Size(800, 600), SplitterDistance = 400 };
         bolme.Panel1.Controls.Add(hatlar);
         bolme.Panel1.Controls.Add(ozet);
@@ -107,7 +110,7 @@ internal sealed class UcGelirYonetimi : UserControl, IYenilenen
         int satilan = 0;
         string sezon = "";
         foreach (var s in Veritabani.Oku("""
-            select sefer_no, rota, model, kapasite, gunluk_talep, gecmis_ort, tahmin, doluluk, onerilen_model,
+            select sefer_no, rota_uzun, model, kapasite, gunluk_talep, gecmis_ort, tahmin, doluluk, onerilen_model,
                    fiyat::int, sezon_fiyati::int, onerilen_fiyat::int, satilan, satis_geliri, id, sezon, sezon_carpani
             from gelir_analizi(@sezon::int) order by sefer_no
             """, ("sezon", (object?)secim ?? DBNull.Value)))
@@ -129,7 +132,7 @@ internal sealed class UcGelirYonetimi : UserControl, IYenilenen
         foreach (var d in oneriDugmeleri) d.Enabled = secim is null;
         ozet.Text = $"Sezon: {sezon}. {(secim is null ? "Önümüzdeki 14 günde" : "Sezon boyunca")} satılan {satilan} bilet, gelir {gelir:N0} TL." +
                     (secim is null ? "" : " Fiyat / uçak önerisi göndermek için sezonu \"Güncel\" yapın.") +
-                    "\nTahmin = baz talep × sezonun talep çarpanı. Doluluk ≥%95 fiyat +%15, ≥%85 +%8, <%65 −%5, <%50 −%12.";
+                    "\nTalep / koltuk = tahmini günlük talep ÷ uçağın koltuğu; %100'ü geçmesi koltuktan fazla yolcu talebi var demektir. ≥%95 fiyat +%15, ≥%85 +%8, <%65 −%5, <%50 −%12.";
     }
 
     private void SezonlariGoster()
@@ -198,6 +201,20 @@ internal sealed class UcGelirYonetimi : UserControl, IYenilenen
             return;
         }
         Iste("Talep", id, new { talep });
+    }
+
+    // Silme de doğrudan yapılmaz: admin onaylayınca gelir_karar() sezonu siler
+    private void SezonSil()
+    {
+        if (sezonlar.SelectedRows.Count == 0 || sezonlar.SelectedRows[0].Tag is not int id)
+        {
+            MessageBox.Show(this, "Tablodan bir sezon seçin.");
+            return;
+        }
+        if (MessageBox.Show(this, $"\"{sezonlar.SelectedRows[0].Cells[0].Value}\" sezonu silinsin mi?\n" +
+                "İstek admin onayına gider. Onaylanınca sezon silinir; sefer fiyatları \"Seferlere Uygula\" ile güncellenir.",
+                "Sezonu Sil", MessageBoxButtons.YesNo) == DialogResult.Yes)
+            Iste("SezonSil", id, new { });
     }
 
     private void SezonDuzenle(int? id)

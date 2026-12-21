@@ -192,6 +192,7 @@ end $$;
 -- Her gün için görevsiz ve izinsiz personelden nöbetçi ekip ayırır.
 -- Pilotlar: her uçak modeli için o modele yetkili birer kaptan ve F/O, sabah (05-17) ve akşam (11-23) nöbeti.
 -- Kabin: 3 kabin amiri ve 6 kabin memuru, sabah/akşam dönüşümlü.
+-- Tekrar çalıştırılınca yalnızca eksik kalan nöbetçiyi tamamlar (Otomatik Planla'ya iki kez basmak sayıyı katlamaz).
 create or replace function standby_planla(p_ilk date, p_son date) returns int language plpgsql as $$
 declare
     gun date;
@@ -227,7 +228,13 @@ begin
                               and gun between i.baslangic and i.bitis)
             -- önce tek modele yetkili olanlar (çok yetkili pilotlar uçuşa kalsın)
             order by (select count(*) from pilot_tip_yetkisi t where t.pilot_id = c.id), random()
-            limit rol.adet;
+            limit greatest(0, rol.adet - (
+                select count(*) from standby s
+                left join pilot p on p.calisan_id = s.calisan_id
+                left join kabin_memuru k on k.calisan_id = s.calisan_id
+                where s.tarih = gun and s.baslangic = rol.bas and coalesce(p.rutbe, k.rutbe) = rol.gorev
+                  and (rol.model is null or exists (select 1 from pilot_tip_yetkisi t
+                                                    where t.pilot_id = s.calisan_id and t.model_id = rol.model))));
             get diagnostics n = row_count;
             toplam := toplam + n;
         end loop;

@@ -5,7 +5,7 @@ using Npgsql;
 internal static class EkEkranlar
 {
     internal static readonly HashSet<string> KaraListe =
-     Veritabani.Oku("select trim(tc) from yolcu where kara_liste").Select(s => (string)s[0]).ToHashSet();
+     Veritabani.Oku("select coz(tc) from yolcu where kara_liste").Select(s => (string)s[0]).ToHashSet();
 
     public static void Ekle(TabControl sekmeler, Hesap hesap)
     {
@@ -109,33 +109,34 @@ internal static class EkEkranlar
                     MessageBox.Show(tablo, "Bu uçağın açık bakım kaydı var.");
                     return;
                 }
+                // Gereken lisans seçilen işten belirlenir: B1 mekanik, B2 elektrik / elektronik
+                string[] isler = ["A-check (B1)", "C-check (B1)", "Mekanik arıza (B1)", "Elektrik / elektronik arıza (B2)"];
+                var secim = EkranStili.SecimFormu(tablo, $"Bakım Kaydı • {kuyruk} • Yapılacak iş", ("Yapılacak iş", isler, isler[0]));
+                if (secim is null) return;
+                string kategori = secim[0].Contains("(B2)") ? "B2" : "B1";
+                bool ariza = secim[0].Contains("arıza");
+                // Yalnızca bu uçak modeli ve kategori için geçerli lisansı olan teknisyenler listelenir
                 var teknisyenler = Veritabani.Oku("""
-                    select c.ad_soyad from calisan c join departman d on d.id = c.departman_id
-                    where d.kod = 'BAKIM' and c.durum = 'Aktif' order by c.ad_soyad
-                    """).Select(s => (string)s[0]).ToArray();
-                var kayit = EkranStili.SecimFormu(tablo, "Bakım Kaydı",
-                    ("Tür", ["A-check", "C-check", "Arıza"], "A-check"),
-                    ("Lisans kategorisi", ["B1 (mekanik)", "B2 (avionik)"], "B1 (mekanik)"),
-                    ("Teknisyen", teknisyenler, hesap.AdSoyad),
-                    ("Açıklama", null, "-"));
-                if (kayit is null) return;
-                int eklenen = Veritabani.Calistir("""
-                    insert into bakim_kaydi (ucak_id, tur, baslangic, teknisyen_id, aciklama, kategori)
-                    select u.id, @tur, current_date, c.id, @aciklama, @kategori
-                    from ucak u
-                    cross join calisan c
-                    join departman d on d.id = c.departman_id
-                    where u.kuyruk_no = @kuyruk and d.kod = 'BAKIM' and c.durum = 'Aktif'
-                      and lower(c.ad_soyad) = lower(@teknisyen)
-                    limit 1
-                    """, ("tur", kayit[0] == "Arıza" ? "Ariza" : "Periyodik"),
-                    ("aciklama", kayit[0] == "C-check" ? "C-check " + kayit[3] : kayit[3]),
-                    ("kategori", kayit[1][..2]), ("kuyruk", kuyruk), ("teknisyen", kayit[2]));
-                if (eklenen == 0)
+                    select c.ad_soyad, c.id from calisan c join departman d on d.id = c.departman_id
+                    cross join ucak u
+                    where d.kod = 'BAKIM' and u.kuyruk_no = @kuyruk and teknisyen_yetkili(c.id, u.id, @kategori)
+                    order by c.ad_soyad
+                    """, ("kuyruk", kuyruk), ("kategori", kategori));
+                if (teknisyenler.Count == 0)
                 {
-                    MessageBox.Show(tablo, "Teknisyen bulunamadı. Bakım departmanındaki bir çalışanın adını yazın.");
+                    MessageBox.Show(tablo, $"{kuyruk} için geçerli {kategori} lisansı olan teknisyen yok.");
                     return;
                 }
+                var kayit = EkranStili.SecimFormu(tablo, $"Bakım Kaydı • {kuyruk} • {secim[0]}",
+                    ($"Teknisyen ({kategori} lisanslı)", teknisyenler.Select(t => (string)t[0]).ToArray(), hesap.AdSoyad),
+                    ("Açıklama", null, "-"));
+                if (kayit is null) return;
+                if (!Veritabani.Dene(tablo, () => Veritabani.Calistir("""
+                    insert into bakim_kaydi (ucak_id, tur, baslangic, teknisyen_id, aciklama, kategori)
+                    select id, @tur, current_date, @teknisyen, @aciklama, @kategori from ucak where kuyruk_no = @kuyruk
+                    """, ("tur", ariza ? "Ariza" : "Periyodik"), ("teknisyen", (int)teknisyenler.First(t => (string)t[0] == kayit[0])[1]),
+                    ("aciklama", secim[0].StartsWith("C-check") ? "C-check " + kayit[1] : kayit[1]),
+                    ("kategori", kategori), ("kuyruk", kuyruk)))) return;
                 Veritabani.Calistir("update ucak set durum = 'Bakimda' where kuyruk_no = @kuyruk", ("kuyruk", kuyruk));
             }
             Yenile();
@@ -176,8 +177,10 @@ internal static class EkEkranlar
         Dugme(islem, "Kara Liste Durumunu Değiştir", () =>
         {
             if (tablo.CurrentRow?.Cells[1].Value is not string kimlik) return;
-            Veritabani.Calistir("update yolcu set kara_liste = not kara_liste where tc = @tc", ("tc", kimlik));
-            if (!KaraListe.Add(kimlik)) KaraListe.Remove(kimlik);
+            // Bellekteki liste, veritabanının döndürdüğü yeni duruma göre güncellenir
+            bool karaListede = Veritabani.Deger<bool>(
+                "update yolcu set kara_liste = not kara_liste where tc = tc_sifrele(@tc) returning kara_liste", ("tc", kimlik));
+            if (karaListede) KaraListe.Add(kimlik); else KaraListe.Remove(kimlik);
             Yenile();
         });
         sayfa.Tag = (Action)Yenile;
@@ -187,7 +190,7 @@ internal static class EkEkranlar
         {
             tablo.Rows.Clear();
             foreach (var satir in Veritabani.Oku("""
-                select ad_soyad, trim(tc), telefon, case when kara_liste then 'Kara listede' else 'Aktif' end
+                select ad_soyad, coz(tc), coz(telefon), case when kara_liste then 'Kara listede' else 'Aktif' end
                 from yolcu
                 order by kara_liste desc, ad_soyad
                 """))

@@ -83,7 +83,7 @@ internal sealed class UcIocc : UserControl, IYenilenen
 
     private void YedekAta()
     {
-        if (alarmlar.CurrentRow?.Tag is not (int sefer, int calisan, "Check-in yok" or "FTL ihlali"))
+        if (alarmlar.SelectedRows.Count == 0 || alarmlar.SelectedRows[0].Tag is not (int sefer, int calisan, "Check-in yok" or "FTL ihlali"))
         {
             MessageBox.Show(this, "Listeden bir \"Check-in yok\" ya da \"FTL ihlali\" alarmı seçin.");
             return;

@@ -4,8 +4,11 @@ namespace proje;
 
 internal static class Veritabani
 {
+    // akem.anahtar: TC ve telefonu şifreleyen/çözen anahtar (13-kisisel-veri-sifreleme.sql).
+    // Veritabanında saklanmaz, her bağlantıda programdan gönderilir.
     private const string Baglanti =
-        "Host=localhost;Port=5432;Database=havayolu_ders;Username=postgres;Command Timeout=120";
+        "Host=localhost;Port=5432;Database=havayolu_ders;Username=postgres;Command Timeout=120;" +
+        "Options=-c akem.anahtar=AKEM-Jet-2026-kisisel-veri";
 
     internal static NpgsqlConnection Ac()
     {

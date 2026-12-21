@@ -90,7 +90,8 @@ namespace proje
                 bagaj.Value = aktifBilet?.BagajKg ?? 0;
                 lblSeciliKoltuk.Text = aktifBilet is null
                     ? "Bilet bulunamadı."
-                    : $"{aktifBilet.Yolcu} | {aktifBilet.Sefer} | {aktifBilet.Paket} | Koltuk: {aktifBilet.Koltuk ?? "Seçilmedi"}";
+                    : $"{aktifBilet.Yolcu} | {aktifBilet.Sefer} | {aktifBilet.Paket} | Koltuk: {aktifBilet.Koltuk ?? "Seçilmedi"}"
+                      + (aktifBilet.IslemeKapali ? "  —  Check-in kapalı (boarding başladı ya da kalkış saati geçti)." : "");
             };
             arama.Controls.Add(pnr);
             arama.Controls.Add(bul);
