@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict ax193slX9XAeqw2JgqtFyAjVbFlTbd9pBEletjuqRtS5mI68Nq0GrCsiYnzoIyi
+\restrict HEDT2fZImMGXzPu8sLBG64FBcwGTRKVlq6RM1EuTdwV1mwfg6RIlqyJkWOayfUq
 
 -- Dumped from database version 17.10
 -- Dumped by pg_dump version 17.10
@@ -5365,6 +5365,7 @@ COPY public.bilet (id, pnr, sefer_id, yolcu_id, sinif, paket, fiyat, bagaj_hakki
 82500	AKEM82500	1370	1	Business	Business	1650.00	30	1A	8 kg	Aktif	0.00	t	t	2026-12-20 16:02:44.134938	\N	\N
 82501	AKEM82501	1380	6634	Business	Business	10500.00	30	\N	8 kg	Aktif	0.00	f	f	2026-12-20 20:14:45.54748	\N	musteri
 82503	AKEM82503	3342	6636	Ekonomi	Basic	1600.00	0	\N	8 kg	Aktif	0.00	f	f	2026-12-21 16:40:47.690301	\N	musteri
+82504	AKEM82504	3370	6637	Ekonomi	Basic	1550.00	0	\N	8 kg	Aktif	0.00	f	f	2026-12-22 15:23:05.646851	\N	musteri
 82154	AKEM82154	3330	6322	Ekonomi	Basic	1650.00	0	7C	8 kg	Aktif	0.00	t	f	2026-12-20 14:33:23.953874	\N	\N
 82502	AKEM82502	1380	6635	Ekonomi	Basic	4200.00	0	3F	8 kg	Aktif	0.00	t	t	2026-12-20 20:21:28.082418	\N	\N
 80302	AKEM80302	3298	1	Business	Business	4000.00	30	\N	8 kg	Aktif	0.00	f	f	2026-12-08 07:45:00	\N	\N
@@ -6573,6 +6574,8 @@ COPY public.ekip_checkin (calisan_id, gun, zaman, kaynak) FROM stdin;
 486	2026-12-24	2026-12-24 16:30:00	Mobil
 487	2026-12-24	2026-12-24 16:30:00	Mobil
 488	2026-12-24	2026-12-24 16:30:00	Mobil
+494	2026-12-22	2026-12-22 15:49:48.638386	IOCC
+3	2026-12-22	2026-12-22 15:55:18.692768	Mobil
 \.
 
 
@@ -6690,6 +6693,7 @@ COPY public.iocc_olay (id, zaman, tur, sefer_id, aciklama) FROM stdin;
 25	2026-12-20 16:10:40.877213	Rotar	1370	0 dk rötar kaydedildi (neden belirtilmedi). Zincirleme etkilenen sefer: 1
 26	2026-12-20 20:17:50.875503	Rotar	1371	30 dk rötar kaydedildi (Operasyon Kontrol). Zincirleme etkilenen sefer: 1
 27	2026-12-20 20:19:22.352723	Rotar	1378	120 dk rötar kaydedildi (hava muhalefeti). Zincirleme etkilenen sefer: 0
+28	2026-12-22 15:49:48.638386	Yedek Atandi	1431	Pınar Gök yerine havalimanındaki nöbetçisi Ceyda Gündoğdu atandı (Kabin Memuru). Neden: göreve hazırım bildirimi yapılmadı
 \.
 
 
@@ -9537,6 +9541,8 @@ COPY public.sefer_ekibi (sefer_id, calisan_id, gorev) FROM stdin;
 3542	94	Kabin Memuru
 3542	99	Kabin Memuru
 3542	108	Kabin Memuru
+1431	494	Kabin Memuru
+1436	494	Kabin Memuru
 1471	14	Kaptan
 1471	18	Birinci Subay
 1471	72	Kabin Amiri
@@ -17764,13 +17770,11 @@ COPY public.sefer_ekibi (sefer_id, calisan_id, gorev) FROM stdin;
 1431	77	Kabin Amiri
 1431	135	Kabin Memuru
 1431	136	Kabin Memuru
-1431	20	Kabin Memuru
 1436	38	Kaptan
 1436	35	Birinci Subay
 1436	77	Kabin Amiri
 1436	135	Kabin Memuru
 1436	136	Kabin Memuru
-1436	20	Kabin Memuru
 1413	46	Kaptan
 1413	57	Birinci Subay
 1413	81	Kabin Amiri
@@ -18359,6 +18363,7 @@ COPY public.standby (id, calisan_id, tarih, yer, baslangic, bitis, durum, sefer_
 1366	67	2026-12-20	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 1367	97	2026-12-20	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 1371	117	2026-12-20	Havalimani	11:00:00	23:00:00	Bekliyor	\N
+1402	494	2026-12-22	Havalimani	05:00:00	17:00:00	Gorevlendirildi	1431
 1373	28	2026-12-21	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 1374	32	2026-12-21	Ev	11:00:00	23:00:00	Bekliyor	\N
 1375	18	2026-12-21	Ev	05:00:00	17:00:00	Bekliyor	\N
@@ -18388,7 +18393,6 @@ COPY public.standby (id, calisan_id, tarih, yer, baslangic, bitis, durum, sefer_
 1399	474	2026-12-22	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 1400	464	2026-12-22	Havalimani	11:00:00	23:00:00	Bekliyor	\N
 1401	470	2026-12-22	Havalimani	11:00:00	23:00:00	Bekliyor	\N
-1402	494	2026-12-22	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 1403	486	2026-12-22	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 1404	506	2026-12-22	Havalimani	05:00:00	17:00:00	Bekliyor	\N
 1405	498	2026-12-22	Havalimani	11:00:00	23:00:00	Bekliyor	\N
@@ -19662,6 +19666,7 @@ COPY public.yolcu (id, tc, ad_soyad, telefon, kara_liste) FROM stdin;
 6635	\\x760a11b1054f1f438333f3bc70208541	fdafasf12345678978	\\xd737dde88f418c97af9f89a226abeadc	f
 1590	\\xfd0cba2b31df78996c0889ad3cf48cb7	Deniz Kaya	\\xc2fc99c5ba91edc88a6ccaaa140b5aa9	f
 6636	\\x70323aa45e12c43e68acd8c969e54775	Deniz Kaya	\\x63e52352b01acf5238fab7b7b452c957	f
+6637	\\x708df46490aa09ab55bcd47778385890	kadir kaya	\\x40d97e7c0b205080768a079d1a3a0154	f
 \.
 
 
@@ -19728,7 +19733,7 @@ SELECT pg_catalog.setval('public.bakim_kaydi_id_seq', 7, true);
 -- Name: bilet_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.bilet_id_seq', 82503, true);
+SELECT pg_catalog.setval('public.bilet_id_seq', 82504, true);
 
 
 --
@@ -19763,7 +19768,7 @@ SELECT pg_catalog.setval('public.havalimani_id_seq', 29, true);
 -- Name: iocc_olay_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.iocc_olay_id_seq', 27, true);
+SELECT pg_catalog.setval('public.iocc_olay_id_seq', 28, true);
 
 
 --
@@ -19784,7 +19789,7 @@ SELECT pg_catalog.setval('public.kullanici_id_seq', 19, true);
 -- Name: pnr_sira; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.pnr_sira', 82503, true);
+SELECT pg_catalog.setval('public.pnr_sira', 82504, true);
 
 
 --
@@ -19847,7 +19852,7 @@ SELECT pg_catalog.setval('public.vardiya_id_seq', 197, true);
 -- Name: yolcu_id_seq; Type: SEQUENCE SET; Schema: public; Owner: -
 --
 
-SELECT pg_catalog.setval('public.yolcu_id_seq', 6636, true);
+SELECT pg_catalog.setval('public.yolcu_id_seq', 6637, true);
 
 
 --
@@ -20401,20 +20406,20 @@ UNION ALL
    FROM public.sefer s
   WHERE ((s.gecikme_dakika > 0) AND ((s.durum)::text = 'Planlandi'::text) AND ((s.kalkis_zamani + make_interval(mins => s.gecikme_dakika)) > now()) AND (s.kalkis_zamani < (now() + '24:00:00'::interval)))
 UNION ALL
- SELECT min(s.kalkis_zamani) AS zaman,
+ SELECT s.kalkis_zamani AS zaman,
         CASE
-            WHEN (min(s.kalkis_zamani) < (now() + '03:00:00'::interval)) THEN 'Kritik'::text
+            WHEN (s.kalkis_zamani < (now() + '03:00:00'::interval)) THEN 'Kritik'::text
             ELSE 'Uyarı'::text
         END AS seviye,
     'Özel talep'::text AS tur,
     s.id AS sefer_id,
     NULL::integer AS calisan_id,
-    format('%s %s: %s özel yolcu talebi bekliyor (%s)'::text, s.sefer_no, to_char(s.kalkis_zamani, 'DD.MM HH24:MI'::text), count(*), string_agg(DISTINCT (t.tur)::text, ', '::text)) AS mesaj
-   FROM ((public.yolcu_talebi t
+    format('%s %s: %s, PNR %s, koltuk %s — %s%s'::text, s.sefer_no, to_char(s.kalkis_zamani, 'DD.MM HH24:MI'::text), y.ad_soyad, b.pnr, COALESCE(b.koltuk_no, 'seçilmedi'::character varying), t.tur, COALESCE(NULLIF(((' ('::text || (t.aciklama)::text) || ')'::text), ' ()'::text), ''::text)) AS mesaj
+   FROM (((public.yolcu_talebi t
      JOIN public.bilet b ON (((b.id = t.bilet_id) AND ((b.durum)::text = 'Aktif'::text))))
      JOIN public.sefer s ON ((s.id = b.sefer_id)))
-  WHERE (((t.durum)::text = 'Bekliyor'::text) AND ((s.durum)::text = ANY ((ARRAY['Planlandi'::character varying, 'Boarding'::character varying])::text[])) AND (s.kalkis_zamani > now()) AND (s.kalkis_zamani < (now() + '24:00:00'::interval)))
-  GROUP BY s.id;
+     JOIN public.yolcu y ON ((y.id = b.yolcu_id)))
+  WHERE (((t.durum)::text = 'Bekliyor'::text) AND ((s.durum)::text = ANY ((ARRAY['Planlandi'::character varying, 'Boarding'::character varying])::text[])) AND (s.kalkis_zamani > now()) AND (s.kalkis_zamani < (now() + '24:00:00'::interval)));
 
 
 --
@@ -20830,5 +20835,5 @@ ALTER TABLE ONLY public.yolcu_talebi
 -- PostgreSQL database dump complete
 --
 
-\unrestrict ax193slX9XAeqw2JgqtFyAjVbFlTbd9pBEletjuqRtS5mI68Nq0GrCsiYnzoIyi
+\unrestrict HEDT2fZImMGXzPu8sLBG64FBcwGTRKVlq6RM1EuTdwV1mwfg6RIlqyJkWOayfUq
 

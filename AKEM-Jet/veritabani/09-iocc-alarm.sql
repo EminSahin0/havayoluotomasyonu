@@ -67,14 +67,16 @@ where s.gecikme_dakika > 0 and s.durum = 'Planlandi'
   and s.kalkis_zamani < now() + interval '24 hours'
 union all
 -- 7) Kalkışa 24 saatten az kaldığı hâlde karşılanmamış özel yolcu talepleri
-select min(s.kalkis_zamani), case when min(s.kalkis_zamani) < now() + interval '3 hours' then 'Kritik' else 'Uyarı' end,
+--    Her talep ayrı satır: yolcunun adı, PNR'ı, koltuğu, talep türü ve açıklaması görünür
+select s.kalkis_zamani, case when s.kalkis_zamani < now() + interval '3 hours' then 'Kritik' else 'Uyarı' end,
        'Özel talep', s.id, null,
-       format('%s %s: %s özel yolcu talebi bekliyor (%s)', s.sefer_no, to_char(s.kalkis_zamani, 'DD.MM HH24:MI'), count(*),
-              string_agg(distinct t.tur, ', '))
+       format('%s %s: %s, PNR %s, koltuk %s — %s%s', s.sefer_no, to_char(s.kalkis_zamani, 'DD.MM HH24:MI'),
+              y.ad_soyad, b.pnr, coalesce(b.koltuk_no, 'seçilmedi'), t.tur,
+              coalesce(nullif(' (' || t.aciklama || ')', ' ()'), ''))
 from yolcu_talebi t join bilet b on b.id = t.bilet_id and b.durum = 'Aktif' join sefer s on s.id = b.sefer_id
+     join yolcu y on y.id = b.yolcu_id
 where t.durum = 'Bekliyor' and s.durum in ('Planlandi', 'Boarding')
-  and s.kalkis_zamani > now() and s.kalkis_zamani < now() + interval '24 hours'
-group by s.id;
+  and s.kalkis_zamani > now() and s.kalkis_zamani < now() + interval '24 hours';
 
 -- Rapor saatine 30 dk kala hâlâ check-in yapmamış personelin yerine otomatik nöbetçi atar.
 create or replace function iocc_otomatik_yedek() returns int language plpgsql as $$
